@@ -15,6 +15,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.compose.ui.platform.LocalContext
 import com.example.myapplication.ui.theme.MyApplicationTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -36,8 +37,9 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun FaceRecognitionPage() {
 
-    val context = androidx.compose.ui.platform.LocalContext.current
+    val context = LocalContext.current
 
+    // 检查摄像头权限
     var hasCameraPermission by remember {
         mutableStateOf(
             ContextCompat.checkSelfPermission(
@@ -47,6 +49,7 @@ fun FaceRecognitionPage() {
         )
     }
 
+    // 摄像头启动状态
     var isCameraStarted by remember {
         mutableStateOf(false)
     }
@@ -56,26 +59,30 @@ fun FaceRecognitionPage() {
         mutableStateOf("模型状态：尚未加载")
     }
 
-    // 保存模型对象
+    // 保存 SCRFD 模型对象
     var scrfdModel by remember {
         mutableStateOf<ScrfdModel?>(null)
     }
 
-    // 协程
+    // 协程作用域
     val scope = rememberCoroutineScope()
 
-    // 加载状态
+    // 模型加载中状态
     var isLoading by remember {
         mutableStateOf(false)
     }
 
+    // 始终获取最新的模型对象
+    val currentScrfdModel = rememberUpdatedState(scrfdModel)
+
     // 页面退出时释放模型
-    DisposableEffect(scrfdModel) {
+    DisposableEffect(Unit) {
         onDispose {
-            scrfdModel?.close()
+            currentScrfdModel.value?.close()
         }
     }
 
+    // 摄像头权限申请
     val permissionLauncher =
         rememberLauncherForActivityResult(
             contract = ActivityResultContracts.RequestPermission()
@@ -108,13 +115,18 @@ fun FaceRecognitionPage() {
 
         Spacer(modifier = Modifier.height(12.dp))
 
+        // 显示摄像头预览
         if (isCameraStarted && hasCameraPermission) {
+
             CameraPreview(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f)
+                    .weight(1f),
+                scrfdModel = scrfdModel
             )
+
         } else {
+
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -160,28 +172,38 @@ fun FaceRecognitionPage() {
         // 加载 SCRFD 模型
         Button(
             onClick = {
+
                 if (!isLoading && scrfdModel == null) {
 
                     isLoading = true
                     modelStatus = "正在加载 SCRFD 模型..."
 
                     scope.launch {
+
                         try {
+
+                            // 在 IO 线程加载模型
                             val loadedModel = withContext(Dispatchers.IO) {
                                 ScrfdModel(context)
                             }
 
                             scrfdModel = loadedModel
 
+                            // 显示模型信息
                             modelStatus =
                                 "模型加载成功！\n" +
                                         "输入节点：${loadedModel.getInputNames()}\n" +
+                                        "输入形状：${loadedModel.getInputShape().contentToString()}\n" +
+                                        "输入类型：${loadedModel.getInputType()}\n" +
                                         "输出节点：${loadedModel.getOutputNames()}"
 
                         } catch (e: Exception) {
+
                             modelStatus =
                                 "模型加载失败：${e.message}"
+
                         } finally {
+
                             isLoading = false
                         }
                     }
@@ -191,12 +213,17 @@ fun FaceRecognitionPage() {
             enabled = !isLoading && scrfdModel == null
         ) {
             Text(
-                if (isLoading) "正在加载..." else "加载 SCRFD 模型"
+                if (isLoading) {
+                    "正在加载..."
+                } else {
+                    "加载 SCRFD 模型"
+                }
             )
         }
 
         Spacer(modifier = Modifier.height(8.dp))
 
+        // 显示模型状态
         Text(
             text = modelStatus,
             style = MaterialTheme.typography.bodySmall
