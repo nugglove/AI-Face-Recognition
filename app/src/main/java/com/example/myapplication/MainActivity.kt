@@ -16,8 +16,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.example.myapplication.ui.theme.MyApplicationTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -47,6 +51,31 @@ fun FaceRecognitionPage() {
         mutableStateOf(false)
     }
 
+    // 模型加载状态
+    var modelStatus by remember {
+        mutableStateOf("模型状态：尚未加载")
+    }
+
+    // 保存模型对象
+    var scrfdModel by remember {
+        mutableStateOf<ScrfdModel?>(null)
+    }
+
+    // 协程
+    val scope = rememberCoroutineScope()
+
+    // 加载状态
+    var isLoading by remember {
+        mutableStateOf(false)
+    }
+
+    // 页面退出时释放模型
+    DisposableEffect(scrfdModel) {
+        onDispose {
+            scrfdModel?.close()
+        }
+    }
+
     val permissionLauncher =
         rememberLauncherForActivityResult(
             contract = ActivityResultContracts.RequestPermission()
@@ -67,7 +96,7 @@ fun FaceRecognitionPage() {
             style = MaterialTheme.typography.headlineMedium
         )
 
-        Spacer(modifier = Modifier.height(20.dp))
+        Spacer(modifier = Modifier.height(12.dp))
 
         Text(
             text = if (isCameraStarted) {
@@ -77,7 +106,7 @@ fun FaceRecognitionPage() {
             }
         )
 
-        Spacer(modifier = Modifier.height(16.dp))
+        Spacer(modifier = Modifier.height(12.dp))
 
         if (isCameraStarted && hasCameraPermission) {
             CameraPreview(
@@ -96,8 +125,9 @@ fun FaceRecognitionPage() {
             }
         }
 
-        Spacer(modifier = Modifier.height(16.dp))
+        Spacer(modifier = Modifier.height(12.dp))
 
+        // 启动摄像头
         Button(
             onClick = {
                 if (hasCameraPermission) {
@@ -115,6 +145,7 @@ fun FaceRecognitionPage() {
 
         Spacer(modifier = Modifier.height(8.dp))
 
+        // 关闭摄像头
         Button(
             onClick = {
                 isCameraStarted = false
@@ -123,5 +154,52 @@ fun FaceRecognitionPage() {
         ) {
             Text("关闭摄像头")
         }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        // 加载 SCRFD 模型
+        Button(
+            onClick = {
+                if (!isLoading && scrfdModel == null) {
+
+                    isLoading = true
+                    modelStatus = "正在加载 SCRFD 模型..."
+
+                    scope.launch {
+                        try {
+                            val loadedModel = withContext(Dispatchers.IO) {
+                                ScrfdModel(context)
+                            }
+
+                            scrfdModel = loadedModel
+
+                            modelStatus =
+                                "模型加载成功！\n" +
+                                        "输入节点：${loadedModel.getInputNames()}\n" +
+                                        "输出节点：${loadedModel.getOutputNames()}"
+
+                        } catch (e: Exception) {
+                            modelStatus =
+                                "模型加载失败：${e.message}"
+                        } finally {
+                            isLoading = false
+                        }
+                    }
+                }
+            },
+            modifier = Modifier.fillMaxWidth(),
+            enabled = !isLoading && scrfdModel == null
+        ) {
+            Text(
+                if (isLoading) "正在加载..." else "加载 SCRFD 模型"
+            )
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Text(
+            text = modelStatus,
+            style = MaterialTheme.typography.bodySmall
+        )
     }
 }
