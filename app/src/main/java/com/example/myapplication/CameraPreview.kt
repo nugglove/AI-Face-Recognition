@@ -3,28 +3,71 @@ package com.example.myapplication
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.graphics.Paint
+import android.graphics.Typeface
+import android.os.SystemClock
+import android.util.Log
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
+import java.util.concurrent.Executors
+
+private data class FaceOverlayState(
+    val detections: List<FaceDetection> = emptyList(),
+    val scale: Float = 1f,
+    val padX: Int = 0,
+    val padY: Int = 0,
+    val imageWidth: Int = 640,
+    val imageHeight: Int = 480,
+    val preprocessTime: Float = 0f,
+    val detectionTime: Float = 0f,
+    val totalTime: Float = 0f
+)
 
 @Composable
-fun CameraPreview(modifier: Modifier = Modifier) {
+fun CameraPreview(
+    modifier: Modifier = Modifier,
+    scrfdModel: ScrfdModel? = null,
+    edgeFaceModel: EdgeFaceModel? = null,
+    onFaceFeatureExtracted: (FloatArray) -> Unit = {},
+    onFaceLost: () -> Unit = {}
+) {
 
     val context = LocalContext.current
 
-    // 检查摄像头权限
-    if (ContextCompat.checkSelfPermission(
+    if (
+        ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.CAMERA
         ) != PackageManager.PERMISSION_GRANTED
@@ -35,55 +78,545 @@ fun CameraPreview(modifier: Modifier = Modifier) {
 
     val lifecycleOwner = context as LifecycleOwner
 
-    // 创建摄像头预览控件
+    var overlayState by remember {
+        mutableStateOf(FaceOverlayState())
+    }
+
     val previewView = remember {
         PreviewView(context).apply {
             scaleType = PreviewView.ScaleType.FILL_CENTER
-            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+            implementationMode =
+                PreviewView.ImplementationMode.COMPATIBLE
         }
     }
 
-    DisposableEffect(lifecycleOwner, previewView) {
+    val preprocessor = remember {
+        ImagePreprocessor()
+    }
+
+    val faceAligner = remember {
+        FaceAligner()
+    }
+
+    val edgeFacePreprocessor = remember {
+        EdgeFacePreprocessor()
+    }
+
+    // 使用最新回调，但不因为回调变化而重新绑定摄像头
+    val currentFeatureCallback =
+        rememberUpdatedState(onFaceFeatureExtracted)
+
+    val currentFaceLostCallback =
+        rememberUpdatedState(onFaceLost)
+
+    DisposableEffect(
+        lifecycleOwner,
+        previewView,
+        scrfdModel,
+        edgeFaceModel
+    ) {
+
+        val analysisExecutor =
+            Executors.newSingleThreadExecutor()
+
+        val mainExecutor =
+            ContextCompat.getMainExecutor(context)
 
         val cameraProviderFuture =
             ProcessCameraProvider.getInstance(context)
 
-        cameraProviderFuture.addListener({
+        var imageAnalysis: ImageAnalysis? = null
+        var isDisposed = false
 
-            val cameraProvider = cameraProviderFuture.get()
+        // 特征提取节流
+        var lastFeatureAttemptTime = 0L
 
-            // 创建预览用例
-            val preview = Preview.Builder().build()
+        // 记录人脸出现状态
+        var faceWasDetected = false
 
-            preview.surfaceProvider = previewView.surfaceProvider
+        val cameraProvider = cameraProviderFuture
 
-            // 选择前置摄像头
-            val cameraSelector = CameraSelector.DEFAULT_FRONT_CAMERA
+        if (scrfdModel == null) {
+            overlayState = FaceOverlayState()
+        }
+
+        cameraProvider.addListener({
+
+            if (isDisposed) return@addListener
 
             try {
-                cameraProvider.unbindAll()
 
-                cameraProvider.bindToLifecycle(
+                val provider = cameraProvider.get()
+
+                val preview = Preview.Builder().build()
+
+                preview.surfaceProvider =
+                    previewView.surfaceProvider
+
+                val analysis = ImageAnalysis.Builder()
+                    .setBackpressureStrategy(
+                        ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST
+                    )
+                    .build()
+
+                imageAnalysis = analysis
+
+                analysis.setAnalyzer(analysisExecutor) { imageProxy ->
+
+                    try {
+
+                        val totalStart =
+                            SystemClock.elapsedRealtimeNanos()
+
+                        val rotationDegrees =
+                            imageProxy.imageInfo.rotationDegrees
+
+                        val rotatedWidth: Int
+                        val rotatedHeight: Int
+
+                        if (
+                            rotationDegrees == 90 ||
+                            rotationDegrees == 270
+                        ) {
+                            rotatedWidth = imageProxy.height
+                            rotatedHeight = imageProxy.width
+                        } else {
+                            rotatedWidth = imageProxy.width
+                            rotatedHeight = imageProxy.height
+                        }
+
+                        // 图像预处理
+                        val preprocessStart =
+                            SystemClock.elapsedRealtimeNanos()
+
+                        val result =
+                            preprocessor.preprocess(imageProxy)
+
+                        val preprocessEnd =
+                            SystemClock.elapsedRealtimeNanos()
+
+                        val preprocessTime =
+                            (preprocessEnd - preprocessStart) /
+                                    1_000_000f
+
+                        // SCRFD 检测
+                        val detectionStart =
+                            SystemClock.elapsedRealtimeNanos()
+
+                        val detections =
+                            scrfdModel?.detect(result.inputData)
+                                ?: emptyList()
+
+                        val detectionEnd =
+                            SystemClock.elapsedRealtimeNanos()
+
+                        val detectionTime =
+                            (detectionEnd - detectionStart) /
+                                    1_000_000f
+
+                        // 人脸出现与消失通知
+                        if (detections.isEmpty()) {
+
+                            if (faceWasDetected) {
+
+                                faceWasDetected = false
+
+                                mainExecutor.execute {
+                                    if (!isDisposed) {
+                                        currentFaceLostCallback.value()
+                                    }
+                                }
+                            }
+
+                        } else {
+                            faceWasDetected = true
+                        }
+
+                        // EdgeFace 特征提取
+                        val now =
+                            SystemClock.elapsedRealtime()
+
+                        if (
+                            detections.isNotEmpty() &&
+                            scrfdModel != null &&
+                            edgeFaceModel != null &&
+                            now - lastFeatureAttemptTime >= 1000L
+                        ) {
+
+                            // 记录尝试时间，避免失败后每帧重复推理
+                            lastFeatureAttemptTime = now
+
+                            // 选择置信度最高的人脸
+                            val face = detections.maxByOrNull {
+                                it.confidence
+                            }!!
+
+                            try {
+
+                                Log.d(
+                                    "EdgeFace",
+                                    "检测到人脸，开始提取特征"
+                                )
+
+                                // 1. 五点对齐
+                                val alignedFace =
+                                    faceAligner.align(
+                                        result.inputData,
+                                        face.keypoints
+                                    )
+
+                                try {
+
+                                    // 2. 输入预处理
+                                    val edgeFaceInput =
+                                        edgeFacePreprocessor.preprocess(
+                                            alignedFace
+                                        )
+
+                                    // 3. ONNX 推理
+                                    val inferenceStart =
+                                        SystemClock.elapsedRealtimeNanos()
+
+                                    val features =
+                                        edgeFaceModel.extractFeature(
+                                            edgeFaceInput
+                                        )
+
+                                    val inferenceEnd =
+                                        SystemClock.elapsedRealtimeNanos()
+
+                                    val inferenceTime =
+                                        (inferenceEnd - inferenceStart) /
+                                                1_000_000f
+
+                                    if (
+                                        features.size == 512 &&
+                                        features.all { it.isFinite() }
+                                    ) {
+
+                                        Log.d(
+                                            "EdgeFace",
+                                            "特征提取成功，维度：${features.size}"
+                                        )
+
+                                        Log.d(
+                                            "EdgeFace",
+                                            "推理耗时：${"%.2f".format(inferenceTime)} ms"
+                                        )
+
+                                        mainExecutor.execute {
+
+                                            if (!isDisposed) {
+
+                                                currentFeatureCallback.value(
+                                                    features.copyOf()
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                } finally {
+                                    alignedFace.recycle()
+                                }
+
+                            } catch (e: Exception) {
+
+                                Log.e(
+                                    "EdgeFace",
+                                    "人脸对齐或特征提取失败",
+                                    e
+                                )
+                            }
+                        }
+
+                        // 总耗时
+                        val totalEnd =
+                            SystemClock.elapsedRealtimeNanos()
+
+                        val totalTime =
+                            (totalEnd - totalStart) /
+                                    1_000_000f
+
+                        val newState = FaceOverlayState(
+                            detections = detections,
+                            scale = result.scale,
+                            padX = result.padX,
+                            padY = result.padY,
+                            imageWidth = rotatedWidth,
+                            imageHeight = rotatedHeight,
+                            preprocessTime = preprocessTime,
+                            detectionTime = detectionTime,
+                            totalTime = totalTime
+                        )
+
+                        mainExecutor.execute {
+                            if (!isDisposed) {
+                                overlayState = newState
+                            }
+                        }
+
+                    } catch (e: Exception) {
+
+                        Log.e(
+                            "SCRFD",
+                            "图像处理或模型推理失败",
+                            e
+                        )
+
+                    } finally {
+                        imageProxy.close()
+                    }
+                }
+
+                val cameraSelector =
+                    CameraSelector.DEFAULT_FRONT_CAMERA
+
+                provider.unbindAll()
+
+                provider.bindToLifecycle(
                     lifecycleOwner,
                     cameraSelector,
-                    preview
+                    preview,
+                    analysis
                 )
 
+                Log.d("SCRFD", "摄像头绑定成功")
+
             } catch (e: Exception) {
-                e.printStackTrace()
+
+                Log.e("SCRFD", "摄像头绑定失败", e)
             }
 
-        }, ContextCompat.getMainExecutor(context))
+        }, mainExecutor)
 
         onDispose {
+
+            isDisposed = true
+
+            imageAnalysis?.clearAnalyzer()
+
             if (cameraProviderFuture.isDone) {
-                cameraProviderFuture.get().unbindAll()
+
+                try {
+                    cameraProviderFuture.get().unbindAll()
+                } catch (e: Exception) {
+                    Log.e("SCRFD", "释放摄像头失败", e)
+                }
             }
+
+            analysisExecutor.shutdown()
         }
     }
 
-    AndroidView(
-        factory = { previewView },
-        modifier = modifier.fillMaxSize()
-    )
+    // 摄像头预览和检测结果绘制
+    Box(modifier = modifier.fillMaxSize()) {
+
+        AndroidView(
+            factory = { previewView },
+            modifier = Modifier.fillMaxSize()
+        )
+
+        var showDetectionDetails by remember {
+            mutableStateOf(false)
+        }
+
+        // 右上角检测详情
+        Column(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(12.dp),
+            horizontalAlignment = Alignment.End
+        ) {
+
+            TextButton(
+                onClick = {
+                    showDetectionDetails = !showDetectionDetails
+                },
+                modifier = Modifier.background(
+                    Color.Black.copy(alpha = 0.65f),
+                    RoundedCornerShape(8.dp)
+                )
+            ) {
+
+                Text(
+                    text = if (showDetectionDetails) {
+                        "收起详情 ▲"
+                    } else {
+                        "检测详情 ▼"
+                    },
+                    color = Color.White,
+                    fontSize = 13.sp
+                )
+            }
+
+            if (showDetectionDetails) {
+
+                Column(
+                    modifier = Modifier
+                        .background(
+                            Color.Black.copy(alpha = 0.75f),
+                            RoundedCornerShape(8.dp)
+                        )
+                        .padding(12.dp)
+                ) {
+
+                    Text(
+                        text = "SCRFD 人脸检测",
+                        color = Color.White,
+                        fontSize = 14.sp
+                    )
+
+                    Text(
+                        text = "预处理：${"%.2f".format(overlayState.preprocessTime)} ms",
+                        color = Color.White,
+                        fontSize = 12.sp
+                    )
+
+                    Text(
+                        text = "模型检测：${"%.2f".format(overlayState.detectionTime)} ms",
+                        color = Color.White,
+                        fontSize = 12.sp
+                    )
+
+                    Text(
+                        text = "总耗时：${"%.2f".format(overlayState.totalTime)} ms",
+                        color = Color.Yellow,
+                        fontSize = 12.sp
+                    )
+
+                    Text(
+                        text = "检测到人脸：${overlayState.detections.size}",
+                        color = Color.White,
+                        fontSize = 12.sp
+                    )
+                }
+            }
+        }
+
+        // 人脸框、关键点、置信度
+        Canvas(
+            modifier = Modifier.fillMaxSize()
+        ) {
+
+            val state = overlayState
+
+            if (state.detections.isEmpty()) {
+                return@Canvas
+            }
+
+            val displayScale = maxOf(
+                size.width / state.imageWidth.toFloat(),
+                size.height / state.imageHeight.toFloat()
+            )
+
+            val offsetX =
+                (size.width -
+                        state.imageWidth * displayScale) / 2f
+
+            val offsetY =
+                (size.height -
+                        state.imageHeight * displayScale) / 2f
+
+            val textPaint = Paint().apply {
+
+                color = android.graphics.Color.GREEN
+                textSize = 36f
+
+                typeface = Typeface.create(
+                    Typeface.DEFAULT,
+                    Typeface.BOLD
+                )
+
+                isAntiAlias = true
+            }
+
+            drawIntoCanvas { canvas ->
+
+                val nativeCanvas = canvas.nativeCanvas
+
+                for (face in state.detections) {
+
+                    val left =
+                        (face.x1 - state.padX) / state.scale
+
+                    val top =
+                        (face.y1 - state.padY) / state.scale
+
+                    val right =
+                        (face.x2 - state.padX) / state.scale
+
+                    val bottom =
+                        (face.y2 - state.padY) / state.scale
+
+                    // 前置摄像头镜像
+                    val screenLeft =
+                        size.width -
+                                (offsetX + right * displayScale)
+
+                    val screenRight =
+                        size.width -
+                                (offsetX + left * displayScale)
+
+                    val screenTop =
+                        offsetY + top * displayScale
+
+                    val screenBottom =
+                        offsetY + bottom * displayScale
+
+                    // 绿色人脸框
+                    drawRect(
+                        color = Color.Green,
+                        topLeft = Offset(
+                            screenLeft,
+                            screenTop
+                        ),
+                        size = androidx.compose.ui.geometry.Size(
+                            screenRight - screenLeft,
+                            screenBottom - screenTop
+                        ),
+                        style = Stroke(width = 4f)
+                    )
+
+                    // 置信度
+                    val confidenceText =
+                        "Face: ${"%.2f".format(face.confidence)}"
+
+                    nativeCanvas.drawText(
+                        confidenceText,
+                        screenLeft.coerceAtLeast(0f),
+                        (screenTop - 10f).coerceAtLeast(36f),
+                        textPaint
+                    )
+
+                    // 五个人脸关键点
+                    for (point in face.keypoints) {
+
+                        val pointX =
+                            (point.first - state.padX) /
+                                    state.scale
+
+                        val pointY =
+                            (point.second - state.padY) /
+                                    state.scale
+
+                        val screenX =
+                            size.width -
+                                    (offsetX + pointX * displayScale)
+
+                        val screenY =
+                            offsetY + pointY * displayScale
+
+                        drawCircle(
+                            color = Color.Red,
+                            radius = 5f,
+                            center = Offset(
+                                screenX,
+                                screenY
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
 }
