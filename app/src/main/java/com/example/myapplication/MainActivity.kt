@@ -65,7 +65,6 @@ fun FaceRecognitionPage() {
 
     val registeredCount = registeredNames.size
 
-    // 启动时自动读取 JSON 数据库
     LaunchedEffect(Unit) {
 
         val result = withContext(Dispatchers.IO) {
@@ -136,7 +135,23 @@ fun FaceRecognitionPage() {
     }
 
     // ==============================
-    // 最新人脸特征
+    // MiniFASNetV2 活体模型
+    // ==============================
+
+    var miniFASNetModel by remember {
+        mutableStateOf<MiniFASNetModel?>(null)
+    }
+
+    var miniFASNetStatus by remember {
+        mutableStateOf("MiniFASNetV2：尚未加载")
+    }
+
+    var isMiniFASNetLoading by remember {
+        mutableStateOf(false)
+    }
+
+    // ==============================
+    // 当前人脸特征与活体状态
     // ==============================
 
     var latestFaceFeature by remember {
@@ -147,14 +162,85 @@ fun FaceRecognitionPage() {
         mutableLongStateOf(0L)
     }
 
-    // 特征必须足够新，避免使用上一张脸
+    var isLiveVerified by remember {
+        mutableStateOf(false)
+    }
+
+    var latestLiveTime by remember {
+        mutableLongStateOf(0L)
+    }
+
+    var livenessMessage by remember {
+        mutableStateOf("等待活体检测")
+    }
+
+    // 接收 CameraPreview 发出的活体状态
+    val currentLiveCallback = rememberUpdatedState<(StableLivenessResult?) -> Unit>(
+        { result ->
+
+            if (result == null) {
+
+                isLiveVerified = false
+                latestLiveTime = 0L
+                latestFaceFeature = null
+                latestFeatureTime = 0L
+                livenessMessage = "未检测到人脸"
+
+            } else {
+
+                latestLiveTime = SystemClock.elapsedRealtime()
+
+                if (!result.stable) {
+
+                    isLiveVerified = false
+                    latestFaceFeature = null
+                    latestFeatureTime = 0L
+
+                    livenessMessage =
+                        "活体分析中：${result.frameCount}/3"
+
+                } else if (result.isLive == true) {
+
+                    isLiveVerified = true
+
+                    livenessMessage =
+                        "活体检测通过，真人分数：${"%.1f".format(result.liveScore * 100)}%"
+
+                } else {
+
+                    isLiveVerified = false
+                    latestFaceFeature = null
+                    latestFeatureTime = 0L
+
+                    livenessMessage =
+                        "活体检测未通过，疑似攻击"
+                }
+            }
+        }
+    )
+
+    // 当前人脸必须同时满足：
+    // 1. 摄像头开启
+    // 2. 活体检测通过
+    // 3. 活体结果未过期
+    // 4. 特征提取结果未过期
     fun getCurrentFaceFeature(): FloatArray? {
 
         if (!isCameraStarted || !hasCameraPermission) {
             return null
         }
 
-        if (SystemClock.elapsedRealtime() - latestFeatureTime > 2500L) {
+        if (!isLiveVerified) {
+            return null
+        }
+
+        val now = SystemClock.elapsedRealtime()
+
+        if (now - latestLiveTime > 1500L) {
+            return null
+        }
+
+        if (now - latestFeatureTime > 2500L) {
             return null
         }
 
@@ -231,12 +317,20 @@ fun FaceRecognitionPage() {
 
     val currentScrfdModel = rememberUpdatedState(scrfdModel)
     val currentEdgeFaceModel = rememberUpdatedState(edgeFaceModel)
+    val currentMiniFASNetModel = rememberUpdatedState(miniFASNetModel)
 
     DisposableEffect(Unit) {
 
         onDispose {
+
             currentScrfdModel.value?.close()
             currentEdgeFaceModel.value?.close()
+            currentMiniFASNetModel.value?.close()
+
+            Log.d(
+                "ModelManager",
+                "所有 ONNX 模型资源已释放"
+            )
         }
     }
 
@@ -268,8 +362,17 @@ fun FaceRecognitionPage() {
         if (feature == null) {
 
             identifyResult = null
-            identifyMessage =
-                "没有获取到当前人脸特征，请正对摄像头"
+
+            identifyMessage = when {
+                !isCameraStarted ->
+                    "请先启动摄像头"
+
+                !isLiveVerified ->
+                    "活体检测尚未通过，拒绝识别"
+
+                else ->
+                    "当前人脸特征已过期，请重新面对摄像头"
+            }
 
             return
         }
@@ -301,18 +404,28 @@ fun FaceRecognitionPage() {
                     FaceDatabase.recognize(feature)
                 }
 
-                identifyResult = result
+                // 防止识别过程中活体状态已经失效
+                if (getCurrentFaceFeature() == null) {
 
-                identifyMessage = when {
+                    identifyResult = null
+                    identifyMessage =
+                        "识别期间活体状态失效，已拒绝本次识别"
 
-                    result == null ->
-                        "识别失败，请检查人脸特征"
+                } else {
 
-                    result.isKnown ->
-                        "识别成功：${result.name}"
+                    identifyResult = result
 
-                    else ->
-                        "未知身份：拒绝通过"
+                    identifyMessage = when {
+
+                        result == null ->
+                            "识别失败，请检查人脸特征"
+
+                        result.isKnown ->
+                            "识别成功：${result.name}"
+
+                        else ->
+                            "未知身份：拒绝通过"
+                    }
                 }
 
             } catch (e: Exception) {
@@ -320,7 +433,11 @@ fun FaceRecognitionPage() {
                 identifyResult = null
                 identifyMessage = "识别异常：${e.message}"
 
-                Log.e("FaceRecognition", "识别失败", e)
+                Log.e(
+                    "FaceRecognition",
+                    "识别失败",
+                    e
+                )
 
             } finally {
                 isRecognizing = false
@@ -369,6 +486,18 @@ fun FaceRecognitionPage() {
             style = MaterialTheme.typography.bodySmall
         )
 
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Text(
+            text = livenessMessage,
+            style = MaterialTheme.typography.bodyMedium,
+            color = if (isLiveVerified) {
+                MaterialTheme.colorScheme.primary
+            } else {
+                MaterialTheme.colorScheme.error
+            }
+        )
+
         Spacer(modifier = Modifier.height(16.dp))
 
         // ==============================
@@ -402,18 +531,30 @@ fun FaceRecognitionPage() {
 
                         edgeFaceModel = edgeFaceModel,
 
+                        miniFASNetModel = miniFASNetModel,
+
                         onFaceFeatureExtracted = { feature ->
 
                             latestFaceFeature = feature.copyOf()
+
                             latestFeatureTime =
                                 SystemClock.elapsedRealtime()
-
                         },
 
                         onFaceLost = {
 
                             latestFaceFeature = null
                             latestFeatureTime = 0L
+
+                            isLiveVerified = false
+                            latestLiveTime = 0L
+
+                            livenessMessage = "未检测到人脸"
+                        },
+
+                        onLivenessChanged = { result ->
+
+                            currentLiveCallback.value(result)
                         }
                     )
 
@@ -454,8 +595,17 @@ fun FaceRecognitionPage() {
                     onClick = {
 
                         isCameraStarted = false
+
                         latestFaceFeature = null
                         latestFeatureTime = 0L
+
+                        isLiveVerified = false
+                        latestLiveTime = 0L
+
+                        livenessMessage = "摄像头已关闭"
+
+                        identifyResult = null
+                        identifyMessage = "摄像头已关闭"
 
                         registerStatus = "摄像头已关闭"
 
@@ -483,9 +633,9 @@ fun FaceRecognitionPage() {
 
                 registerStatus =
                     if (getCurrentFaceFeature() != null) {
-                        "已获取当前人脸特征"
+                        "活体检测通过，已获取当前人脸特征"
                     } else {
-                        "请先启动摄像头并等待人脸特征"
+                        "请先启动摄像头并通过活体检测"
                     }
 
                 showRegisterDialog = true
@@ -676,9 +826,14 @@ fun FaceRecognitionPage() {
                                         "请先获得本人同意并勾选确认"
                                 }
 
+                                miniFASNetModel == null -> {
+                                    registerStatus =
+                                        "请先加载 MiniFASNetV2 活体检测模型"
+                                }
+
                                 feature == null -> {
                                     registerStatus =
-                                        "没有获取到当前人脸，请重新面对摄像头"
+                                        "活体检测尚未通过或人脸特征已过期"
                                 }
 
                                 isRegistering -> Unit
@@ -1082,8 +1237,7 @@ fun FaceRecognitionPage() {
                                         refreshDatabaseState()
 
                                         identifyResult = null
-                                        identifyMessage =
-                                            "模板已删除"
+                                        identifyMessage = "模板已删除"
 
                                         Log.d(
                                             "FaceDatabase",
@@ -1168,6 +1322,7 @@ fun FaceRecognitionPage() {
 
                     Spacer(modifier = Modifier.height(20.dp))
 
+                    // SCRFD
                     Button(
                         onClick = {
 
@@ -1225,10 +1380,12 @@ fun FaceRecognitionPage() {
 
                     Spacer(modifier = Modifier.height(16.dp))
 
+                    // EdgeFace
                     Button(
                         onClick = {
 
-                            if (!isEdgeFaceLoading &&
+                            if (
+                                !isEdgeFaceLoading &&
                                 edgeFaceModel == null
                             ) {
 
@@ -1283,6 +1440,77 @@ fun FaceRecognitionPage() {
 
                     Text(
                         text = edgeFaceStatus,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+
+                    Spacer(modifier = Modifier.height(16.dp))
+
+                    // MiniFASNetV2
+                    Button(
+                        onClick = {
+
+                            if (
+                                !isMiniFASNetLoading &&
+                                miniFASNetModel == null
+                            ) {
+
+                                isMiniFASNetLoading = true
+
+                                miniFASNetStatus =
+                                    "正在加载 MiniFASNetV2 模型..."
+
+                                scope.launch {
+
+                                    try {
+
+                                        val loadedModel =
+                                            withContext(Dispatchers.IO) {
+                                                MiniFASNetModel(context)
+                                            }
+
+                                        miniFASNetModel = loadedModel
+
+                                        miniFASNetStatus =
+                                            "MiniFASNetV2 活体检测模型加载成功！"
+
+                                        Log.d(
+                                            "MiniFASNet",
+                                            "活体检测模型加载成功"
+                                        )
+
+                                    } catch (e: Exception) {
+
+                                        miniFASNetStatus =
+                                            "MiniFASNetV2 加载失败：${e.message}"
+
+                                        Log.e(
+                                            "MiniFASNet",
+                                            "模型加载失败",
+                                            e
+                                        )
+
+                                    } finally {
+                                        isMiniFASNetLoading = false
+                                    }
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !isMiniFASNetLoading &&
+                                miniFASNetModel == null
+                    ) {
+
+                        Text(
+                            if (isMiniFASNetLoading) {
+                                "正在加载活体检测模型..."
+                            } else {
+                                "加载 MiniFASNetV2 活体检测模型"
+                            }
+                        )
+                    }
+
+                    Text(
+                        text = miniFASNetStatus,
                         style = MaterialTheme.typography.bodySmall
                     )
 

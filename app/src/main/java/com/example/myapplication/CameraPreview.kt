@@ -4,6 +4,7 @@ package com.example.myapplication
 import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.Paint
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.os.SystemClock
 import android.util.Log
@@ -33,8 +34,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -52,7 +53,9 @@ private data class FaceOverlayState(
     val imageHeight: Int = 480,
     val preprocessTime: Float = 0f,
     val detectionTime: Float = 0f,
-    val totalTime: Float = 0f
+    val totalTime: Float = 0f,
+    val liveness: StableLivenessResult? = null,
+    val livenessTime: Float = 0f
 )
 
 @Composable
@@ -60,8 +63,10 @@ fun CameraPreview(
     modifier: Modifier = Modifier,
     scrfdModel: ScrfdModel? = null,
     edgeFaceModel: EdgeFaceModel? = null,
+    miniFASNetModel: MiniFASNetModel? = null,
     onFaceFeatureExtracted: (FloatArray) -> Unit = {},
-    onFaceLost: () -> Unit = {}
+    onFaceLost: () -> Unit = {},
+    onLivenessChanged: (StableLivenessResult?) -> Unit = {}
 ) {
 
     val context = LocalContext.current
@@ -102,18 +107,25 @@ fun CameraPreview(
         EdgeFacePreprocessor()
     }
 
-    // 使用最新回调，但不因为回调变化而重新绑定摄像头
+    val livenessPreprocessor = remember {
+        LivenessPreprocessor()
+    }
+
     val currentFeatureCallback =
         rememberUpdatedState(onFaceFeatureExtracted)
 
     val currentFaceLostCallback =
         rememberUpdatedState(onFaceLost)
 
+    val currentLivenessCallback =
+        rememberUpdatedState(onLivenessChanged)
+
     DisposableEffect(
         lifecycleOwner,
         previewView,
         scrfdModel,
-        edgeFaceModel
+        edgeFaceModel,
+        miniFASNetModel
     ) {
 
         val analysisExecutor =
@@ -128,30 +140,55 @@ fun CameraPreview(
         var imageAnalysis: ImageAnalysis? = null
         var isDisposed = false
 
-        // 特征提取节流
+        // 以下变量只在 analyzer 单线程中访问
         var lastFeatureAttemptTime = 0L
+        var lastLivenessAttemptTime = 0L
 
-        // 记录人脸出现状态
         var faceWasDetected = false
+        var livenessUnavailableReported = false
 
-        val cameraProvider = cameraProviderFuture
+        var latestLiveness: StableLivenessResult? = null
+        var latestLivenessTime = 0L
+        var lastLivenessInferenceTime = 0f
+
+        var lastTrackedFaceRect: RectF? = null
+
+        val livenessStabilizer = LivenessStabilizer(
+            windowSize = 5,
+            minimumFrames = 3
+        )
+
+        fun publishLiveness(result: StableLivenessResult?) {
+            mainExecutor.execute {
+                if (!isDisposed) {
+                    currentLivenessCallback.value(result)
+                }
+            }
+        }
+
+        fun resetLiveness() {
+            latestLiveness = null
+            latestLivenessTime = 0L
+            lastLivenessInferenceTime = 0f
+            livenessStabilizer.reset()
+            lastTrackedFaceRect = null
+            publishLiveness(null)
+        }
 
         if (scrfdModel == null) {
             overlayState = FaceOverlayState()
         }
 
-        cameraProvider.addListener({
+        cameraProviderFuture.addListener({
 
             if (isDisposed) return@addListener
 
             try {
 
-                val provider = cameraProvider.get()
+                val provider = cameraProviderFuture.get()
 
                 val preview = Preview.Builder().build()
-
-                preview.surfaceProvider =
-                    previewView.surfaceProvider
+                preview.surfaceProvider = previewView.surfaceProvider
 
                 val analysis = ImageAnalysis.Builder()
                     .setBackpressureStrategy(
@@ -185,7 +222,7 @@ fun CameraPreview(
                             rotatedHeight = imageProxy.height
                         }
 
-                        // 图像预处理
+                        // 1. SCRFD 图像预处理
                         val preprocessStart =
                             SystemClock.elapsedRealtimeNanos()
 
@@ -199,7 +236,7 @@ fun CameraPreview(
                             (preprocessEnd - preprocessStart) /
                                     1_000_000f
 
-                        // SCRFD 检测
+                        // 2. SCRFD 人脸检测
                         val detectionStart =
                             SystemClock.elapsedRealtimeNanos()
 
@@ -214,66 +251,286 @@ fun CameraPreview(
                             (detectionEnd - detectionStart) /
                                     1_000_000f
 
-                        // 人脸出现与消失通知
+                        val now =
+                            SystemClock.elapsedRealtime()
+
+                        // 3. 人脸消失处理
                         if (detections.isEmpty()) {
 
                             if (faceWasDetected) {
 
                                 faceWasDetected = false
 
+                                resetLiveness()
+
                                 mainExecutor.execute {
                                     if (!isDisposed) {
                                         currentFaceLostCallback.value()
                                     }
                                 }
+
+                            } else if (latestLiveness != null) {
+                                resetLiveness()
                             }
 
+                            lastLivenessAttemptTime = 0L
+                            lastFeatureAttemptTime = 0L
+                            lastTrackedFaceRect = null
+
                         } else {
+
                             faceWasDetected = true
                         }
 
-                        // EdgeFace 特征提取
-                        val now =
+                        // 4. 选择置信度最高的人脸
+                        val selectedFace =
+                            detections.maxByOrNull {
+                                it.confidence
+                            }
+
+                        // 将 SCRFD 坐标还原为旋转后的原图坐标
+                        val faceRect = selectedFace?.let { face ->
+
+                            RectF(
+                                (face.x1 - result.padX) / result.scale,
+                                (face.y1 - result.padY) / result.scale,
+                                (face.x2 - result.padX) / result.scale,
+                                (face.y2 - result.padY) / result.scale
+                            )
+                        }
+
+                        // 5. 检查当前人脸是否发生明显切换
+                        if (faceRect != null) {
+
+                            val previousRect = lastTrackedFaceRect
+
+                            if (previousRect != null) {
+
+                                val dx =
+                                    faceRect.centerX() -
+                                            previousRect.centerX()
+
+                                val dy =
+                                    faceRect.centerY() -
+                                            previousRect.centerY()
+
+                                val distance =
+                                    kotlin.math.sqrt(
+                                        dx * dx + dy * dy
+                                    )
+
+                                val referenceSize =
+                                    maxOf(
+                                        previousRect.width(),
+                                        previousRect.height(),
+                                        faceRect.width(),
+                                        faceRect.height()
+                                    )
+
+                                if (
+                                    referenceSize > 0f &&
+                                    distance > referenceSize * 1.2f
+                                ) {
+
+                                    Log.d(
+                                        "Liveness",
+                                        "检测到人脸位置明显变化，重置活体历史"
+                                    )
+
+                                    resetLiveness()
+                                    lastLivenessAttemptTime = 0L
+                                    lastFeatureAttemptTime = 0L
+                                }
+                            }
+
+                            lastTrackedFaceRect =
+                                RectF(faceRect)
+                        }
+
+                        // 6. MiniFASNetV2 活体检测
+                        if (
+                            selectedFace != null &&
+                            faceRect != null &&
+                            miniFASNetModel != null &&
+                            now - lastLivenessAttemptTime >= 200L
+                        ) {
+
+                            lastLivenessAttemptTime = now
+
+                            var rotatedBitmap:
+                                    android.graphics.Bitmap? = null
+
+                            try {
+
+                                val currentBitmap =
+                                    preprocessor.toRotatedBitmap(imageProxy)
+
+                                rotatedBitmap = currentBitmap
+
+                                // 调试日志：检查旋转后的图像尺寸和人脸框
+                                Log.d(
+                                    "LivenessDebug",
+                                    "旋转后Bitmap=${currentBitmap.width}x${currentBitmap.height}, " +
+                                            "SCRFD还原人脸框=$faceRect, " +
+                                            "旋转角度=$rotationDegrees"
+                                )
+
+                                // 调试日志：检查人脸框是否落在图像范围内
+                                Log.d(
+                                    "LivenessDebug",
+                                    "人脸框范围检查：" +
+                                            "left=${faceRect.left}, " +
+                                            "top=${faceRect.top}, " +
+                                            "right=${faceRect.right}, " +
+                                            "bottom=${faceRect.bottom}, " +
+                                            "图像宽高=${currentBitmap.width}x${currentBitmap.height}"
+                                )
+
+                                val livenessStart =
+                                    SystemClock.elapsedRealtimeNanos()
+
+                                // 注意：这里传入 context
+                                val livenessInput =
+                                    livenessPreprocessor.preprocess(
+                                        context = context,
+                                        bitmap = currentBitmap,
+                                        faceBox = faceRect
+                                    )
+
+                                val rawResult =
+                                    miniFASNetModel.predict(
+                                        livenessInput
+                                    )
+
+                                Log.d(
+                                    "MiniFASNet",
+                                    "预测类别=${rawResult.predictedClass}, " +
+                                            "真人分数=${rawResult.liveScore}, " +
+                                            "攻击分数=${rawResult.attackScore}, " +
+                                            "全部概率=${rawResult.probabilities.joinToString()}"
+                                )
+
+                                val livenessEnd =
+                                    SystemClock.elapsedRealtimeNanos()
+
+                                lastLivenessInferenceTime =
+                                    (livenessEnd - livenessStart) /
+                                            1_000_000f
+
+                                val stableResult =
+                                    livenessStabilizer.add(rawResult)
+
+                                latestLiveness = stableResult
+                                latestLivenessTime =
+                                    SystemClock.elapsedRealtime()
+
+                                publishLiveness(stableResult)
+
+                                Log.d(
+                                    "Liveness",
+                                    "真人分数：${rawResult.liveScore}，" +
+                                            "攻击风险：${rawResult.attackScore}，" +
+                                            "稳定：${stableResult.stable}，" +
+                                            "真人判定：${stableResult.isLive}"
+                                )
+
+                            } catch (e: Exception) {
+
+                                Log.e(
+                                    "Liveness",
+                                    "活体检测失败，清除之前的活体结果",
+                                    e
+                                )
+
+                                resetLiveness()
+
+                            } finally {
+                                rotatedBitmap?.recycle()
+                            }
+                        }
+
+                        // 模型未加载时，不允许进入活体通过状态
+                        if (
+                            detections.isNotEmpty() &&
+                            miniFASNetModel == null &&
+                            !livenessUnavailableReported
+                        ) {
+
+                            livenessUnavailableReported = true
+
+                            latestLiveness = null
+                            latestLivenessTime = 0L
+
+                            publishLiveness(null)
+                        }
+
+                        // 7. 检查活体结果是否过期
+                        val livenessNow =
                             SystemClock.elapsedRealtime()
 
                         if (
-                            detections.isNotEmpty() &&
-                            scrfdModel != null &&
-                            edgeFaceModel != null &&
-                            now - lastFeatureAttemptTime >= 1000L
+                            latestLiveness != null &&
+                            livenessNow - latestLivenessTime > 1200L
                         ) {
 
-                            // 记录尝试时间，避免失败后每帧重复推理
-                            lastFeatureAttemptTime = now
+                            Log.w(
+                                "Liveness",
+                                "活体结果已过期，撤销真人状态"
+                            )
 
-                            // 选择置信度最高的人脸
-                            val face = detections.maxByOrNull {
-                                it.confidence
-                            }!!
+                            resetLiveness()
+                        }
+
+                        val displayedLiveness =
+                            latestLiveness
+
+                        val displayedLivenessTime =
+                            if (displayedLiveness != null) {
+                                lastLivenessInferenceTime
+                            } else {
+                                0f
+                            }
+
+                        // 8. 只有稳定判定为真人才允许提取特征
+                        val isCurrentlyLive =
+                            displayedLiveness?.stable == true &&
+                                    displayedLiveness.isLive == true &&
+                                    livenessNow - latestLivenessTime <= 1200L
+
+                        // 9. EdgeFace 特征提取
+                        val featureNow =
+                            SystemClock.elapsedRealtime()
+
+                        if (
+                            selectedFace != null &&
+                            isCurrentlyLive &&
+                            scrfdModel != null &&
+                            edgeFaceModel != null &&
+                            featureNow - lastFeatureAttemptTime >= 1000L
+                        ) {
+
+                            lastFeatureAttemptTime = featureNow
 
                             try {
 
                                 Log.d(
                                     "EdgeFace",
-                                    "检测到人脸，开始提取特征"
+                                    "活体通过，开始提取人脸特征"
                                 )
 
-                                // 1. 五点对齐
                                 val alignedFace =
                                     faceAligner.align(
                                         result.inputData,
-                                        face.keypoints
+                                        selectedFace.keypoints
                                     )
 
                                 try {
 
-                                    // 2. 输入预处理
                                     val edgeFaceInput =
                                         edgeFacePreprocessor.preprocess(
                                             alignedFace
                                         )
 
-                                    // 3. ONNX 推理
                                     val inferenceStart =
                                         SystemClock.elapsedRealtimeNanos()
 
@@ -294,23 +551,33 @@ fun CameraPreview(
                                         features.all { it.isFinite() }
                                     ) {
 
-                                        Log.d(
-                                            "EdgeFace",
-                                            "特征提取成功，维度：${features.size}"
-                                        )
+                                        val latestCheck =
+                                            latestLiveness
 
-                                        Log.d(
-                                            "EdgeFace",
-                                            "推理耗时：${"%.2f".format(inferenceTime)} ms"
-                                        )
+                                        val stillLive =
+                                            latestCheck?.stable == true &&
+                                                    latestCheck.isLive == true &&
+                                                    SystemClock.elapsedRealtime() -
+                                                    latestLivenessTime <= 1200L
 
-                                        mainExecutor.execute {
+                                        if (stillLive) {
 
-                                            if (!isDisposed) {
+                                            Log.d(
+                                                "EdgeFace",
+                                                "特征提取成功，维度：${features.size}"
+                                            )
 
-                                                currentFeatureCallback.value(
-                                                    features.copyOf()
-                                                )
+                                            Log.d(
+                                                "EdgeFace",
+                                                "推理耗时：${"%.2f".format(inferenceTime)} ms"
+                                            )
+
+                                            mainExecutor.execute {
+                                                if (!isDisposed) {
+                                                    currentFeatureCallback.value(
+                                                        features.copyOf()
+                                                    )
+                                                }
                                             }
                                         }
                                     }
@@ -329,7 +596,7 @@ fun CameraPreview(
                             }
                         }
 
-                        // 总耗时
+                        // 10. 总耗时
                         val totalEnd =
                             SystemClock.elapsedRealtimeNanos()
 
@@ -346,7 +613,9 @@ fun CameraPreview(
                             imageHeight = rotatedHeight,
                             preprocessTime = preprocessTime,
                             detectionTime = detectionTime,
-                            totalTime = totalTime
+                            totalTime = totalTime,
+                            liveness = displayedLiveness,
+                            livenessTime = displayedLivenessTime
                         )
 
                         mainExecutor.execute {
@@ -384,7 +653,11 @@ fun CameraPreview(
 
             } catch (e: Exception) {
 
-                Log.e("SCRFD", "摄像头绑定失败", e)
+                Log.e(
+                    "SCRFD",
+                    "摄像头绑定失败",
+                    e
+                )
             }
 
         }, mainExecutor)
@@ -396,11 +669,14 @@ fun CameraPreview(
             imageAnalysis?.clearAnalyzer()
 
             if (cameraProviderFuture.isDone) {
-
                 try {
                     cameraProviderFuture.get().unbindAll()
                 } catch (e: Exception) {
-                    Log.e("SCRFD", "释放摄像头失败", e)
+                    Log.e(
+                        "SCRFD",
+                        "释放摄像头失败",
+                        e
+                    )
                 }
             }
 
@@ -408,7 +684,7 @@ fun CameraPreview(
         }
     }
 
-    // 摄像头预览和检测结果绘制
+    // 摄像头预览与检测结果
     Box(modifier = modifier.fillMaxSize()) {
 
         AndroidView(
@@ -489,8 +765,112 @@ fun CameraPreview(
                         color = Color.White,
                         fontSize = 12.sp
                     )
+
+                    Text(
+                        text = "活体检测耗时：${"%.2f".format(overlayState.livenessTime)} ms",
+                        color = Color.White,
+                        fontSize = 12.sp
+                    )
+
+                    val live = overlayState.liveness
+
+                    Text(
+                        text = when {
+                            miniFASNetModel == null ->
+                                "活体检测：模型未连接"
+
+                            live == null ->
+                                "活体检测：等待人脸"
+
+                            !live.stable ->
+                                "活体检测：正在分析 ${live.frameCount}/3"
+
+                            live.isLive == true ->
+                                "活体检测：真人"
+
+                            else ->
+                                "活体检测：疑似攻击"
+                        },
+                        color = when {
+                            live?.stable == true && live.isLive == true ->
+                                Color.Green
+
+                            live?.stable == true && live.isLive == false ->
+                                Color.Red
+
+                            else ->
+                                Color.Yellow
+                        },
+                        fontSize = 12.sp
+                    )
+
+                    if (live != null) {
+
+                        Text(
+                            text = "真人分数：${"%.1f".format(live.liveScore * 100)}%",
+                            color = Color.White,
+                            fontSize = 12.sp
+                        )
+
+                        Text(
+                            text = "攻击风险：${"%.1f".format(live.attackScore * 100)}%",
+                            color = Color.White,
+                            fontSize = 12.sp
+                        )
+                    }
                 }
             }
+        }
+
+        // 活体检测状态显示
+        val live = overlayState.liveness
+
+        if (overlayState.detections.isNotEmpty()) {
+
+            val statusText = when {
+                miniFASNetModel == null ->
+                    "活体模型未连接"
+
+                live == null ->
+                    "正在进行活体检测…"
+
+                !live.stable ->
+                    "活体分析中 ${live.frameCount}/3"
+
+                live.isLive == true ->
+                    "真人"
+
+                else ->
+                    "疑似攻击"
+            }
+
+            val statusColor = when {
+                live?.stable == true && live.isLive == true ->
+                    Color(0xFF00C853)
+
+                live?.stable == true && live.isLive == false ->
+                    Color.Red
+
+                else ->
+                    Color.Yellow
+            }
+
+            Text(
+                text = statusText,
+                color = statusColor,
+                fontSize = 18.sp,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 36.dp)
+                    .background(
+                        Color.Black.copy(alpha = 0.7f),
+                        RoundedCornerShape(10.dp)
+                    )
+                    .padding(
+                        horizontal = 20.dp,
+                        vertical = 10.dp
+                    )
+            )
         }
 
         // 人脸框、关键点、置信度
@@ -510,12 +890,10 @@ fun CameraPreview(
             )
 
             val offsetX =
-                (size.width -
-                        state.imageWidth * displayScale) / 2f
+                (size.width - state.imageWidth * displayScale) / 2f
 
             val offsetY =
-                (size.height -
-                        state.imageHeight * displayScale) / 2f
+                (size.height - state.imageHeight * displayScale) / 2f
 
             val textPaint = Paint().apply {
 
@@ -563,7 +941,6 @@ fun CameraPreview(
                     val screenBottom =
                         offsetY + bottom * displayScale
 
-                    // 绿色人脸框
                     drawRect(
                         color = Color.Green,
                         topLeft = Offset(
@@ -577,7 +954,6 @@ fun CameraPreview(
                         style = Stroke(width = 4f)
                     )
 
-                    // 置信度
                     val confidenceText =
                         "Face: ${"%.2f".format(face.confidence)}"
 
@@ -592,12 +968,10 @@ fun CameraPreview(
                     for (point in face.keypoints) {
 
                         val pointX =
-                            (point.first - state.padX) /
-                                    state.scale
+                            (point.first - state.padX) / state.scale
 
                         val pointY =
-                            (point.second - state.padY) /
-                                    state.scale
+                            (point.second - state.padY) / state.scale
 
                         val screenX =
                             size.width -
