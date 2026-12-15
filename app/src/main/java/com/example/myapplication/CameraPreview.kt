@@ -42,6 +42,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
+import com.example.myapplication.ai.AiInference
 import java.util.concurrent.Executors
 
 private data class FaceOverlayState(
@@ -62,8 +63,7 @@ private data class FaceOverlayState(
 fun CameraPreview(
     modifier: Modifier = Modifier,
     scrfdModel: ScrfdModel? = null,
-    edgeFaceModel: EdgeFaceModel? = null,
-    miniFASNetModel: MiniFASNetModel? = null,
+    aiInference: AiInference? = null,
     onFaceFeatureExtracted: (FloatArray) -> Unit = {},
     onFaceLost: () -> Unit = {},
     onLivenessChanged: (StableLivenessResult?) -> Unit = {}
@@ -124,8 +124,7 @@ fun CameraPreview(
         lifecycleOwner,
         previewView,
         scrfdModel,
-        edgeFaceModel,
-        miniFASNetModel
+        aiInference
     ) {
 
         val analysisExecutor =
@@ -351,7 +350,7 @@ fun CameraPreview(
                         if (
                             selectedFace != null &&
                             faceRect != null &&
-                            miniFASNetModel != null &&
+                            aiInference?.isReady() == true &&
                             now - lastLivenessAttemptTime >= 200L
                         ) {
 
@@ -397,10 +396,14 @@ fun CameraPreview(
                                         faceBox = faceRect
                                     )
 
+                                // 走 AiInference：单进程模式直接调用本地模型，
+                                // 双进程模式则是一次 Binder 调用，耗时里含 IPC 开销
+                                val inference = aiInference
+                                    ?: throw IllegalStateException("推理后端尚未就绪")
+
                                 val rawResult =
-                                    miniFASNetModel.predict(
-                                        livenessInput
-                                    )
+                                    inference.runLiveness(livenessInput)
+                                        .toLivenessResult()
 
                                 Log.d(
                                     "MiniFASNet",
@@ -452,7 +455,7 @@ fun CameraPreview(
                         // 模型未加载时，不允许进入活体通过状态
                         if (
                             detections.isNotEmpty() &&
-                            miniFASNetModel == null &&
+                            aiInference?.isReady() != true &&
                             !livenessUnavailableReported
                         ) {
 
@@ -505,7 +508,7 @@ fun CameraPreview(
                             selectedFace != null &&
                             isCurrentlyLive &&
                             scrfdModel != null &&
-                            edgeFaceModel != null &&
+                            aiInference?.isReady() == true &&
                             featureNow - lastFeatureAttemptTime >= 1000L
                         ) {
 
@@ -531,11 +534,16 @@ fun CameraPreview(
                                             alignedFace
                                         )
 
+                                    val featureInference =
+                                        aiInference ?: throw IllegalStateException(
+                                            "推理后端尚未就绪"
+                                        )
+
                                     val inferenceStart =
                                         SystemClock.elapsedRealtimeNanos()
 
                                     val features =
-                                        edgeFaceModel.extractFeature(
+                                        featureInference.runFeature(
                                             edgeFaceInput
                                         )
 
@@ -692,6 +700,24 @@ fun CameraPreview(
             modifier = Modifier.fillMaxSize()
         )
 
+        // 多张人脸提示：只取置信度最高的一张做活体与特征，需提醒保持单人
+        if (overlayState.detections.size > 1) {
+
+            Text(
+                text = "检测到 ${overlayState.detections.size} 张人脸，请保持画面中只有一人",
+                color = Color.White,
+                fontSize = 12.sp,
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(12.dp)
+                    .background(
+                        Color(0xFFD84315).copy(alpha = 0.88f),
+                        RoundedCornerShape(8.dp)
+                    )
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+            )
+        }
+
         var showDetectionDetails by remember {
             mutableStateOf(false)
         }
@@ -776,7 +802,7 @@ fun CameraPreview(
 
                     Text(
                         text = when {
-                            miniFASNetModel == null ->
+                            aiInference?.isReady() != true ->
                                 "活体检测：模型未连接"
 
                             live == null ->
@@ -828,7 +854,7 @@ fun CameraPreview(
         if (overlayState.detections.isNotEmpty()) {
 
             val statusText = when {
-                miniFASNetModel == null ->
+                aiInference?.isReady() != true ->
                     "活体模型未连接"
 
                 live == null ->

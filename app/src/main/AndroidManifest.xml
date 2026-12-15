@@ -21,6 +21,7 @@
 
         <activity
             android:name=".MainActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|density"
             android:exported="true"
             android:label="@string/app_name"
             android:theme="@style/Theme.MyApplication"
@@ -32,6 +33,17 @@
             </intent-filter>
 
         </activity>
+
+        <!--
+            独立 AI 推理进程。
+            android:process=":ai" 让该 Service 运行在独立进程中，
+            与主进程只通过 Binder（IFaceAiService）通信。
+        -->
+        <service
+            android:name=".ai.FaceAiService"
+            android:exported="false"
+            android:process=":ai" />
+
     </application>
 
 </manifest>

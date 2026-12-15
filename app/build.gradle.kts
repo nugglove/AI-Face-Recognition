@@ -33,6 +33,8 @@ android {
     }
     buildFeatures {
         compose = true
+        // 主进程与 :ai 推理进程之间用 AIDL 定义的 Binder 接口通信
+        aidl = true
     }
 }
 
