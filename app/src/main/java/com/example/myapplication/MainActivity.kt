@@ -2,26 +2,46 @@
 package com.example.myapplication
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Bundle
 import android.os.SystemClock
+import android.provider.Settings
 import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import androidx.core.content.ContextCompat
+import com.example.myapplication.ai.AiInference
+import com.example.myapplication.ai.AiServiceClient
+import com.example.myapplication.ai.LocalAiInference
+import com.example.myapplication.ai.RemoteAiInference
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.example.myapplication.ui.theme.MyApplicationTheme
@@ -65,7 +85,6 @@ fun FaceRecognitionPage() {
 
     val registeredCount = registeredNames.size
 
-    // 启动时自动读取 JSON 数据库
     LaunchedEffect(Unit) {
 
         val result = withContext(Dispatchers.IO) {
@@ -136,7 +155,233 @@ fun FaceRecognitionPage() {
     }
 
     // ==============================
-    // 最新人脸特征
+    // MiniFASNetV2 活体模型
+    // ==============================
+
+    var miniFASNetModel by remember {
+        mutableStateOf<MiniFASNetModel?>(null)
+    }
+
+    var miniFASNetStatus by remember {
+        mutableStateOf("MiniFASNetV2：尚未加载")
+    }
+
+    var isMiniFASNetLoading by remember {
+        mutableStateOf(false)
+    }
+
+    // ==============================
+    // 三个模型的加载逻辑
+    // 进入页面自动加载，同时供"重新加载"按钮复用
+    // ==============================
+
+    suspend fun loadScrfdModel() {
+
+        if (isLoading || scrfdModel != null) return
+
+        isLoading = true
+        modelStatus = "正在加载 SCRFD 模型…"
+
+        try {
+
+            val loaded = withContext(Dispatchers.IO) {
+                ScrfdModel(context)
+            }
+
+            scrfdModel?.close()
+            scrfdModel = loaded
+            modelStatus = "SCRFD 人脸检测已就绪"
+
+        } catch (e: Exception) {
+
+            modelStatus = "SCRFD 加载失败：${e.message}"
+
+            Log.e("SCRFD", "模型加载失败", e)
+
+        } finally {
+            isLoading = false
+        }
+    }
+
+    suspend fun loadEdgeFaceModel() {
+
+        if (isEdgeFaceLoading || edgeFaceModel != null) return
+
+        isEdgeFaceLoading = true
+        edgeFaceStatus = "正在加载 EdgeFace 模型…"
+
+        try {
+
+            val loaded = withContext(Dispatchers.IO) {
+                EdgeFaceModel(context)
+            }
+
+            edgeFaceModel?.close()
+            edgeFaceModel = loaded
+            edgeFaceStatus = "EdgeFace 特征提取已就绪"
+
+        } catch (e: Exception) {
+
+            edgeFaceStatus = "EdgeFace 加载失败：${e.message}"
+
+            Log.e("EdgeFace", "模型加载失败", e)
+
+        } finally {
+            isEdgeFaceLoading = false
+        }
+    }
+
+    suspend fun loadMiniFASNetModel() {
+
+        if (isMiniFASNetLoading || miniFASNetModel != null) return
+
+        isMiniFASNetLoading = true
+        miniFASNetStatus = "正在加载 MiniFASNetV2 模型…"
+
+        try {
+
+            val loaded = withContext(Dispatchers.IO) {
+                MiniFASNetModel(context)
+            }
+
+            miniFASNetModel?.close()
+            miniFASNetModel = loaded
+            miniFASNetStatus = "MiniFASNetV2 活体检测已就绪"
+
+            Log.d("MiniFASNet", "活体检测模型加载成功")
+
+        } catch (e: Exception) {
+
+            miniFASNetStatus = "MiniFASNetV2 加载失败：${e.message}"
+
+            Log.e("MiniFASNet", "模型加载失败", e)
+
+        } finally {
+            isMiniFASNetLoading = false
+        }
+    }
+
+    // ==============================
+    // 运行架构：单进程 / 双进程（Binder IPC）
+    // ==============================
+
+    // 默认双进程：摄像头与 SCRFD 在主进程，活体与特征提取在 :ai 进程
+    var useAiProcess by remember {
+        mutableStateOf(true)
+    }
+
+    val aiClient = remember {
+        AiServiceClient(context.applicationContext)
+    }
+
+    var aiSnapshot by remember {
+        mutableStateOf(aiClient.snapshot())
+    }
+
+    // 单进程实现用 lambda 取模型，异步加载完成后自动生效
+    val localInference = remember {
+        LocalAiInference(
+            livenessProvider = { miniFASNetModel },
+            featureProvider = { edgeFaceModel }
+        )
+    }
+
+    val remoteInference = remember {
+        RemoteAiInference(aiClient)
+    }
+
+    val aiInference: AiInference =
+        if (useAiProcess) remoteInference else localInference
+
+    LaunchedEffect(useAiProcess) {
+        if (useAiProcess) aiClient.start() else aiClient.stop()
+    }
+
+    DisposableEffect(Unit) {
+        onDispose { aiClient.stop() }
+    }
+
+    // 调试面板轮询：连接状态、请求统计、两个进程的 PSS
+    LaunchedEffect(useAiProcess) {
+
+        while (isActive) {
+
+            aiSnapshot = withContext(Dispatchers.IO) {
+                aiClient.snapshot(includeMemory = useAiProcess)
+            }
+
+            delay(500L)
+        }
+    }
+
+    val remoteReady = aiSnapshot.modelsReady
+
+    val edgeFaceReady =
+        if (useAiProcess) remoteReady else edgeFaceModel != null
+
+    val livenessReady =
+        if (useAiProcess) remoteReady else miniFASNetModel != null
+
+    val loadedCount =
+        listOf(scrfdModel != null, edgeFaceReady, livenessReady).count { it }
+
+    // 双进程模式下，这两个模型的状态由推理服务进程决定
+    val displayEdgeFaceStatus = if (useAiProcess) {
+        when {
+            remoteReady -> "EdgeFace 特征提取已就绪（推理服务进程）"
+            aiSnapshot.state == AiServiceClient.ConnectionState.CONNECTED ->
+                "推理服务进程正在加载模型…"
+            aiSnapshot.state == AiServiceClient.ConnectionState.DISCONNECTED ->
+                "推理服务已断开，正在重连…"
+            else -> "等待推理服务进程…"
+        }
+    } else {
+        edgeFaceStatus
+    }
+
+    val displayMiniFASNetStatus = if (useAiProcess) {
+        when {
+            remoteReady -> "MiniFASNetV2 活体检测已就绪（推理服务进程）"
+            aiSnapshot.state == AiServiceClient.ConnectionState.CONNECTED ->
+                "推理服务进程正在加载模型…"
+            aiSnapshot.state == AiServiceClient.ConnectionState.DISCONNECTED ->
+                "推理服务已断开，正在重连…"
+            else -> "等待推理服务进程…"
+        }
+    } else {
+        miniFASNetStatus
+    }
+
+    // 进入页面即自动加载：SCRFD 始终在本进程；
+    // 双进程模式下另外两个模型由 :ai 进程负责，不在主进程重复加载
+    LaunchedEffect(useAiProcess) {
+
+        loadScrfdModel()
+
+        if (useAiProcess) {
+
+            // 从单进程切回双进程：释放主进程里多余的模型，
+            // 否则两个进程会各持一份 ORT session，内存直接翻倍
+            if (edgeFaceModel != null) {
+                edgeFaceModel?.close()
+                edgeFaceModel = null
+                edgeFaceStatus = "由推理服务进程提供"
+            }
+
+            if (miniFASNetModel != null) {
+                miniFASNetModel?.close()
+                miniFASNetModel = null
+                miniFASNetStatus = "由推理服务进程提供"
+            }
+
+        } else {
+            loadEdgeFaceModel()
+            loadMiniFASNetModel()
+        }
+    }
+
+    // ==============================
+    // 当前人脸特征与活体状态
     // ==============================
 
     var latestFaceFeature by remember {
@@ -147,14 +392,85 @@ fun FaceRecognitionPage() {
         mutableLongStateOf(0L)
     }
 
-    // 特征必须足够新，避免使用上一张脸
+    var isLiveVerified by remember {
+        mutableStateOf(false)
+    }
+
+    var latestLiveTime by remember {
+        mutableLongStateOf(0L)
+    }
+
+    var livenessMessage by remember {
+        mutableStateOf("等待活体检测")
+    }
+
+    // 接收 CameraPreview 发出的活体状态
+    val currentLiveCallback = rememberUpdatedState<(StableLivenessResult?) -> Unit>(
+        { result ->
+
+            if (result == null) {
+
+                isLiveVerified = false
+                latestLiveTime = 0L
+                latestFaceFeature = null
+                latestFeatureTime = 0L
+                livenessMessage = "未检测到人脸"
+
+            } else {
+
+                latestLiveTime = SystemClock.elapsedRealtime()
+
+                if (!result.stable) {
+
+                    isLiveVerified = false
+                    latestFaceFeature = null
+                    latestFeatureTime = 0L
+
+                    livenessMessage =
+                        "活体分析中：${result.frameCount}/3"
+
+                } else if (result.isLive == true) {
+
+                    isLiveVerified = true
+
+                    livenessMessage =
+                        "活体检测通过，真人分数：${"%.1f".format(result.liveScore * 100)}%"
+
+                } else {
+
+                    isLiveVerified = false
+                    latestFaceFeature = null
+                    latestFeatureTime = 0L
+
+                    livenessMessage =
+                        "活体检测未通过，疑似攻击"
+                }
+            }
+        }
+    )
+
+    // 当前人脸必须同时满足：
+    // 1. 摄像头开启
+    // 2. 活体检测通过
+    // 3. 活体结果未过期
+    // 4. 特征提取结果未过期
     fun getCurrentFaceFeature(): FloatArray? {
 
         if (!isCameraStarted || !hasCameraPermission) {
             return null
         }
 
-        if (SystemClock.elapsedRealtime() - latestFeatureTime > 2500L) {
+        if (!isLiveVerified) {
+            return null
+        }
+
+        val now = SystemClock.elapsedRealtime()
+
+        if (now - latestLiveTime > 1500L) {
+            return null
+        }
+
+        if (now - latestFeatureTime > 2500L) {
             return null
         }
 
@@ -231,18 +547,31 @@ fun FaceRecognitionPage() {
 
     val currentScrfdModel = rememberUpdatedState(scrfdModel)
     val currentEdgeFaceModel = rememberUpdatedState(edgeFaceModel)
+    val currentMiniFASNetModel = rememberUpdatedState(miniFASNetModel)
 
     DisposableEffect(Unit) {
 
         onDispose {
+
             currentScrfdModel.value?.close()
             currentEdgeFaceModel.value?.close()
+            currentMiniFASNetModel.value?.close()
+
+            Log.d(
+                "ModelManager",
+                "所有 ONNX 模型资源已释放"
+            )
         }
     }
 
     // ==============================
     // 摄像头权限申请
     // ==============================
+
+    // 权限被"拒绝且不再询问"后，只能引导用户去系统设置开启
+    var permissionDeniedForever by remember {
+        mutableStateOf(false)
+    }
 
     val permissionLauncher =
         rememberLauncherForActivityResult(
@@ -252,10 +581,80 @@ fun FaceRecognitionPage() {
             hasCameraPermission = granted
             isCameraStarted = granted
 
-            if (!granted) {
-                Log.e("Camera", "用户未授予摄像头权限")
+            if (granted) {
+
+                permissionDeniedForever = false
+
+            } else {
+
+                // 系统不再弹窗 = 用户勾选了"不再询问"，或已被判定为永久拒绝
+                val canAskAgain =
+                    (context as? ComponentActivity)
+                        ?.shouldShowRequestPermissionRationale(
+                            Manifest.permission.CAMERA
+                        ) ?: true
+
+                permissionDeniedForever = !canAskAgain
+
+                Log.e(
+                    "Camera",
+                    "用户未授予摄像头权限，可再次申请：$canAskAgain"
+                )
             }
         }
+
+    // 从系统设置返回时，重新读取一次权限状态
+    DisposableEffect(context) {
+
+        val lifecycleOwner = context as? LifecycleOwner
+
+        val observer = LifecycleEventObserver { _, event ->
+
+            if (event == Lifecycle.Event.ON_RESUME) {
+
+                val granted = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.CAMERA
+                ) == PackageManager.PERMISSION_GRANTED
+
+                if (granted) {
+                    hasCameraPermission = true
+                    permissionDeniedForever = false
+                } else {
+                    hasCameraPermission = false
+                }
+            }
+        }
+
+        lifecycleOwner?.lifecycle?.addObserver(observer)
+
+        onDispose {
+            lifecycleOwner?.lifecycle?.removeObserver(observer)
+        }
+    }
+
+    fun openAppSettings() {
+
+        val intent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", context.packageName, null)
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+
+        try {
+            context.startActivity(intent)
+        } catch (e: Exception) {
+            Log.e("Camera", "无法打开应用设置页", e)
+        }
+    }
+
+    fun requestCameraPermission() {
+
+        if (permissionDeniedForever) {
+            openAppSettings()
+        } else {
+            permissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
 
     // ==============================
     // 执行身份识别
@@ -268,8 +667,17 @@ fun FaceRecognitionPage() {
         if (feature == null) {
 
             identifyResult = null
-            identifyMessage =
-                "没有获取到当前人脸特征，请正对摄像头"
+
+            identifyMessage = when {
+                !isCameraStarted ->
+                    "请先启动摄像头"
+
+                !isLiveVerified ->
+                    "活体检测尚未通过，拒绝识别"
+
+                else ->
+                    "当前人脸特征已过期，请重新面对摄像头"
+            }
 
             return
         }
@@ -301,18 +709,28 @@ fun FaceRecognitionPage() {
                     FaceDatabase.recognize(feature)
                 }
 
-                identifyResult = result
+                // 防止识别过程中活体状态已经失效
+                if (getCurrentFaceFeature() == null) {
 
-                identifyMessage = when {
+                    identifyResult = null
+                    identifyMessage =
+                        "识别期间活体状态失效，已拒绝本次识别"
 
-                    result == null ->
-                        "识别失败，请检查人脸特征"
+                } else {
 
-                    result.isKnown ->
-                        "识别成功：${result.name}"
+                    identifyResult = result
 
-                    else ->
-                        "未知身份：拒绝通过"
+                    identifyMessage = when {
+
+                        result == null ->
+                            "识别失败，请检查人脸特征"
+
+                        result.isKnown ->
+                            "识别成功：${result.name}"
+
+                        else ->
+                            "未知身份：拒绝通过"
+                    }
                 }
 
             } catch (e: Exception) {
@@ -320,7 +738,11 @@ fun FaceRecognitionPage() {
                 identifyResult = null
                 identifyMessage = "识别异常：${e.message}"
 
-                Log.e("FaceRecognition", "识别失败", e)
+                Log.e(
+                    "FaceRecognition",
+                    "识别失败",
+                    e
+                )
 
             } finally {
                 isRecognizing = false
@@ -340,43 +762,73 @@ fun FaceRecognitionPage() {
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
 
-        Spacer(modifier = Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
 
-        Text(
-            text = "AI 人脸识别系统",
-            style = MaterialTheme.typography.headlineMedium
-        )
+            Column(modifier = Modifier.weight(1f)) {
 
-        Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = "AI 人脸识别系统",
+                    style = MaterialTheme.typography.headlineMedium,
+                    fontWeight = FontWeight.Bold
+                )
 
-        Text(
-            text = if (isCameraStarted) {
-                "摄像头运行中"
-            } else {
-                "摄像头未启动"
-            },
-            color = if (isCameraStarted) {
-                MaterialTheme.colorScheme.primary
-            } else {
-                MaterialTheme.colorScheme.onSurfaceVariant
+                Text(
+                    text = "端侧离线推理 · 人脸检测 / 活体防伪 / 身份识别",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
-        )
 
-        Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.width(8.dp))
 
-        Text(
-            text = databaseStatus,
-            style = MaterialTheme.typography.bodySmall
-        )
+            StatusPill(
+                text = if (isCameraStarted) "运行中" else "待机",
+                positive = isCameraStarted
+            )
+        }
 
-        Spacer(modifier = Modifier.height(16.dp))
+        Spacer(modifier = Modifier.height(14.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+
+            SummaryTile(
+                modifier = Modifier.weight(1f),
+                label = "摄像头",
+                value = if (isCameraStarted) "运行中" else "未启动"
+            )
+
+            SummaryTile(
+                modifier = Modifier.weight(1f),
+                label = "活体检测",
+                value = when {
+                    isLiveVerified -> "已通过"
+                    !isCameraStarted -> "待机"
+                    else -> "分析中"
+                }
+            )
+
+            SummaryTile(
+                modifier = Modifier.weight(1f),
+                label = "人脸模板",
+                value = "$registeredCount 人"
+            )
+        }
+
+        Spacer(modifier = Modifier.height(14.dp))
 
         // ==============================
         // 模块一：人脸采集与检测
         // ==============================
 
         Card(
-            modifier = Modifier.fillMaxWidth()
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(20.dp)
         ) {
 
             Column(
@@ -384,36 +836,63 @@ fun FaceRecognitionPage() {
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
 
-                Text(
-                    text = "01  人脸采集与检测",
-                    style = MaterialTheme.typography.titleLarge
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
 
-                Spacer(modifier = Modifier.height(12.dp))
+                    Text(
+                        text = "01",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.Bold
+                    )
+
+                    Spacer(modifier = Modifier.width(8.dp))
+
+                    Text(
+                        text = "人脸采集与检测",
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
 
                 if (isCameraStarted && hasCameraPermission) {
 
                     CameraPreview(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(320.dp),
+                            .height(340.dp)
+                            .clip(RoundedCornerShape(16.dp)),
 
                         scrfdModel = scrfdModel,
 
-                        edgeFaceModel = edgeFaceModel,
+                        aiInference = aiInference,
 
                         onFaceFeatureExtracted = { feature ->
 
                             latestFaceFeature = feature.copyOf()
+
                             latestFeatureTime =
                                 SystemClock.elapsedRealtime()
-
                         },
 
                         onFaceLost = {
 
                             latestFaceFeature = null
                             latestFeatureTime = 0L
+
+                            isLiveVerified = false
+                            latestLiveTime = 0L
+
+                            livenessMessage = "未检测到人脸"
+                        },
+
+                        onLivenessChanged = { result ->
+
+                            currentLiveCallback.value(result)
                         }
                     )
 
@@ -422,145 +901,492 @@ fun FaceRecognitionPage() {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(320.dp),
+                            .height(340.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant),
                         contentAlignment = Alignment.Center
                     ) {
-                        Text("前置摄像头预览区域")
+
+                        if (!hasCameraPermission) {
+
+                            Column(
+                                modifier = Modifier.padding(24.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+
+                                Text(
+                                    text = "需要摄像头权限",
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+
+                                Spacer(modifier = Modifier.height(8.dp))
+
+                                Text(
+                                    text = if (permissionDeniedForever) {
+                                        "摄像头权限已被拒绝。请前往“设置 → 应用 → 应用管理 → 本应用 → 权限”开启摄像头，返回后会自动刷新状态。"
+                                    } else {
+                                        "开启权限后即可进行人脸采集与活体检测。所有数据只在本机处理。"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textAlign = TextAlign.Center
+                                )
+
+                                Spacer(modifier = Modifier.height(16.dp))
+
+                                Button(
+                                    onClick = { requestCameraPermission() }
+                                ) {
+                                    Text(
+                                        if (permissionDeniedForever) {
+                                            "去系统设置开启"
+                                        } else {
+                                            "授予摄像头权限"
+                                        }
+                                    )
+                                }
+                            }
+
+                        } else {
+
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+
+                                Text(
+                                    text = "摄像头未启动",
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+
+                                Spacer(modifier = Modifier.height(6.dp))
+
+                                Text(
+                                    text = "点击下方按钮开启前置摄像头",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
                     }
                 }
 
-                Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(10.dp))
 
-                Button(
-                    onClick = {
-
-                        if (hasCameraPermission) {
-                            isCameraStarted = true
-                        } else {
-                            permissionLauncher.launch(
-                                Manifest.permission.CAMERA
-                            )
-                        }
+                Text(
+                    text = livenessMessage,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (isLiveVerified) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
                     },
+                    textAlign = TextAlign.Center
+                )
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Row(
                     modifier = Modifier.fillMaxWidth(),
-                    enabled = !isCameraStarted
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text("启动前置摄像头")
-                }
 
-                Spacer(modifier = Modifier.height(6.dp))
+                    Button(
+                        onClick = {
 
-                OutlinedButton(
-                    onClick = {
+                            if (hasCameraPermission) {
+                                isCameraStarted = true
+                            } else {
+                                requestCameraPermission()
+                            }
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp),
+                        enabled = !isCameraStarted
+                    ) {
+                        Text("启动摄像头")
+                    }
 
-                        isCameraStarted = false
-                        latestFaceFeature = null
-                        latestFeatureTime = 0L
+                    OutlinedButton(
+                        onClick = {
 
-                        registerStatus = "摄像头已关闭"
+                            isCameraStarted = false
 
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    enabled = isCameraStarted
-                ) {
-                    Text("关闭摄像头")
+                            latestFaceFeature = null
+                            latestFeatureTime = 0L
+
+                            isLiveVerified = false
+                            latestLiveTime = 0L
+
+                            livenessMessage = "摄像头已关闭"
+
+                            identifyResult = null
+                            identifyMessage = "摄像头已关闭"
+
+                            registerStatus = "摄像头已关闭"
+
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp),
+                        enabled = isCameraStarted
+                    ) {
+                        Text("关闭摄像头")
+                    }
                 }
             }
         }
 
-        Spacer(modifier = Modifier.height(16.dp))
+        Spacer(modifier = Modifier.height(14.dp))
 
         // ==============================
-        // 模块二：人脸注册
+        // 模块二：人脸注册 / 模块三：身份识别
         // ==============================
 
-        Button(
-            onClick = {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
 
-                personName = ""
-                consentGiven = false
-                isRegistering = false
+            Button(
+                onClick = {
 
-                registerStatus =
-                    if (getCurrentFaceFeature() != null) {
-                        "已获取当前人脸特征"
-                    } else {
-                        "请先启动摄像头并等待人脸特征"
+                    personName = ""
+                    consentGiven = false
+                    isRegistering = false
+
+                    registerStatus =
+                        if (getCurrentFaceFeature() != null) {
+                            "活体检测通过，已获取当前人脸特征"
+                        } else {
+                            "请先启动摄像头并通过活体检测"
+                        }
+
+                    showRegisterDialog = true
+                },
+                modifier = Modifier
+                    .weight(1f)
+                    .height(56.dp),
+                shape = RoundedCornerShape(16.dp),
+                enabled = databaseReady
+            ) {
+                Text(
+                    text = "02  人脸注册",
+                    style = MaterialTheme.typography.titleSmall
+                )
+            }
+
+            Button(
+                onClick = {
+
+                    showIdentifyDialog = true
+                    performRecognition()
+                },
+                modifier = Modifier
+                    .weight(1f)
+                    .height(56.dp),
+                shape = RoundedCornerShape(16.dp),
+                enabled = databaseReady
+            ) {
+                Text(
+                    text = "03  身份识别",
+                    style = MaterialTheme.typography.titleSmall
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        // ==============================
+        // 模块四：模板管理 / 模型管理
+        // ==============================
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+
+            OutlinedButton(
+                onClick = {
+                    refreshDatabaseState()
+                    showTemplateDialog = true
+                },
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp),
+                shape = RoundedCornerShape(16.dp),
+                enabled = databaseReady
+            ) {
+                Text("04  模板管理")
+            }
+
+            OutlinedButton(
+                onClick = {
+                    showModelDialog = true
+                },
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp),
+                shape = RoundedCornerShape(16.dp)
+            ) {
+                Text("模型管理")
+            }
+        }
+
+        Spacer(modifier = Modifier.height(14.dp))
+
+        // ==============================
+        // 模型状态（自动加载结果）
+        // ==============================
+
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(20.dp)
+        ) {
+
+            Column(modifier = Modifier.padding(14.dp)) {
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+
+                    Text(
+                        text = "模型状态",
+                        style = MaterialTheme.typography.titleSmall,
+                        modifier = Modifier.weight(1f)
+                    )
+
+                    Text(
+                        text = "${loadedCount}/3 就绪",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                ModelStatusRow(
+                    name = "SCRFD 人脸检测",
+                    ready = scrfdModel != null,
+                    status = modelStatus
+                )
+
+                ModelStatusRow(
+                    name = "EdgeFace 特征提取",
+                    ready = edgeFaceReady,
+                    status = displayEdgeFaceStatus
+                )
+
+                ModelStatusRow(
+                    name = "MiniFASNetV2 活体防伪",
+                    ready = livenessReady,
+                    status = displayMiniFASNetStatus
+                )
+
+                if (loadedCount < 3) {
+
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    TextButton(
+                        onClick = {
+                            scope.launch {
+                                loadScrfdModel()
+                                if (!useAiProcess) {
+                                    loadEdgeFaceModel()
+                                    loadMiniFASNetModel()
+                                } else {
+                                    aiClient.reconnectNow()
+                                }
+                            }
+                        },
+                        enabled = !isLoading &&
+                                !isEdgeFaceLoading &&
+                                !isMiniFASNetLoading
+                    ) {
+                        Text("重新加载未就绪的模型")
+                    }
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        // ==================================================
+        // 运行架构 / IPC 调试面板
+        // ==================================================
+
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(20.dp)
+        ) {
+
+            Column(modifier = Modifier.padding(16.dp)) {
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+
+                    Text(
+                        text = "运行架构",
+                        style = MaterialTheme.typography.titleSmall,
+                        modifier = Modifier.weight(1f)
+                    )
+
+                    StatusPill(
+                        text = if (useAiProcess) "双进程" else "单进程",
+                        positive = useAiProcess
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+
+                    Column(modifier = Modifier.weight(1f)) {
+
+                        Text(
+                            text = "AI 推理独立进程",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+
+                        Text(
+                            text = "活体 + 特征提取走 Binder；人脸检测需整帧数据，留在主进程",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
 
-                showRegisterDialog = true
-            },
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(64.dp),
-            enabled = databaseReady
-        ) {
-            Text(
-                text = "02  人脸注册",
-                style = MaterialTheme.typography.titleMedium
-            )
+                    Switch(
+                        checked = useAiProcess,
+                        onCheckedChange = { useAiProcess = it }
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                InfoLine(
+                    label = "主进程 PID",
+                    value = aiSnapshot.mainPid.toString()
+                )
+
+                InfoLine(
+                    label = "推理进程 PID",
+                    value = if (aiSnapshot.servicePid > 0) {
+                        aiSnapshot.servicePid.toString()
+                    } else {
+                        "—"
+                    }
+                )
+
+                InfoLine(
+                    label = "服务连接",
+                    value = buildString {
+                        append(aiSnapshot.state.label)
+                        if (aiSnapshot.rebindAttempt > 0) {
+                            append("（已重连 ${aiSnapshot.rebindAttempt} 次）")
+                        }
+                    }
+                )
+
+                InfoLine(
+                    label = "IPC 请求",
+                    value = "${aiSnapshot.totalCalls} 次  " +
+                            "成功 ${aiSnapshot.okCalls} / 失败 ${aiSnapshot.failedCalls} / " +
+                            "超时 ${aiSnapshot.timeoutCalls}"
+                )
+
+                InfoLine(
+                    label = "平均时延",
+                    value = if (aiSnapshot.okCalls > 0) {
+                        "%.1f ms（峰值 %d ms）".format(
+                            aiSnapshot.avgCostMs,
+                            aiSnapshot.maxCostMs
+                        )
+                    } else {
+                        "—"
+                    }
+                )
+
+                if (useAiProcess) {
+
+                    InfoLine(
+                        label = "进程内存",
+                        value = buildString {
+                            append("主 ${aiSnapshot.mainPssKb / 1024} MB")
+                            append(" · 推理 ")
+                            append(
+                                if (aiSnapshot.servicePssKb > 0) {
+                                    "${aiSnapshot.servicePssKb / 1024} MB"
+                                } else {
+                                    "—"
+                                }
+                            )
+                        }
+                    )
+                }
+
+                aiSnapshot.lastError?.let { error ->
+
+                    InfoLine(
+                        label = "最近异常",
+                        value = error
+                    )
+                }
+
+                if (aiSnapshot.records.isNotEmpty()) {
+
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    Text(
+                        text = "最近 IPC 流水",
+                        style = MaterialTheme.typography.labelMedium
+                    )
+
+                    Spacer(modifier = Modifier.height(4.dp))
+
+                    aiSnapshot.records.takeLast(6).reversed().forEach { record ->
+
+                        Text(
+                            text = "#${record.seq}  ${record.kind} · " +
+                                    "${record.costMs} ms · ${record.status} · " +
+                                    "pid ${record.servicePid}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+
+                    OutlinedButton(
+                        onClick = { aiClient.crashServiceForTest() },
+                        modifier = Modifier.weight(1f),
+                        enabled = useAiProcess &&
+                                aiSnapshot.state ==
+                                AiServiceClient.ConnectionState.CONNECTED
+                    ) {
+                        Text("模拟服务崩溃", fontSize = 12.sp)
+                    }
+
+                    OutlinedButton(
+                        onClick = { aiClient.reconnectNow() },
+                        modifier = Modifier.weight(1f),
+                        enabled = useAiProcess
+                    ) {
+                        Text("重新连接", fontSize = 12.sp)
+                    }
+                }
+            }
         }
 
-        Spacer(modifier = Modifier.height(12.dp))
-
-        // ==============================
-        // 模块三：身份识别
-        // ==============================
-
-        Button(
-            onClick = {
-
-                showIdentifyDialog = true
-                performRecognition()
-            },
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(64.dp),
-            enabled = databaseReady
-        ) {
-            Text(
-                text = "03  身份识别",
-                style = MaterialTheme.typography.titleMedium
-            )
-        }
-
-        Spacer(modifier = Modifier.height(12.dp))
-
-        // ==============================
-        // 模块四：模板管理
-        // ==============================
-
-        OutlinedButton(
-            onClick = {
-                refreshDatabaseState()
-                showTemplateDialog = true
-            },
-            modifier = Modifier.fillMaxWidth(),
-            enabled = databaseReady
-        ) {
-            Text("04  模板管理与删除")
-        }
-
-        Spacer(modifier = Modifier.height(12.dp))
-
-        // ==============================
-        // 模型管理
-        // ==============================
-
-        OutlinedButton(
-            onClick = {
-                showModelDialog = true
-            },
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text("模型管理")
-        }
-
-        Spacer(modifier = Modifier.height(8.dp))
+        Spacer(modifier = Modifier.height(10.dp))
 
         Text(
-            text = "已注册人脸：$registeredCount 人",
-            style = MaterialTheme.typography.bodyMedium
+            text = databaseStatus,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center
         )
 
         Spacer(modifier = Modifier.height(12.dp))
@@ -676,9 +1502,14 @@ fun FaceRecognitionPage() {
                                         "请先获得本人同意并勾选确认"
                                 }
 
+                                !livenessReady -> {
+                                    registerStatus =
+                                        "请先等待活体检测模型就绪"
+                                }
+
                                 feature == null -> {
                                     registerStatus =
-                                        "没有获取到当前人脸，请重新面对摄像头"
+                                        "活体检测尚未通过或人脸特征已过期"
                                 }
 
                                 isRegistering -> Unit
@@ -1082,8 +1913,7 @@ fun FaceRecognitionPage() {
                                         refreshDatabaseState()
 
                                         identifyResult = null
-                                        identifyMessage =
-                                            "模板已删除"
+                                        identifyMessage = "模板已删除"
 
                                         Log.d(
                                             "FaceDatabase",
@@ -1166,125 +1996,61 @@ fun FaceRecognitionPage() {
                         style = MaterialTheme.typography.titleLarge
                     )
 
-                    Spacer(modifier = Modifier.height(20.dp))
+                    Text(
+                        text = "三个模型在进入页面时会自动加载，无需手动操作。若某个模型加载失败，可点击下方按钮重试。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    ModelStatusRow(
+                        name = "SCRFD 人脸检测",
+                        ready = scrfdModel != null,
+                        status = modelStatus
+                    )
+
+                    ModelStatusRow(
+                        name = "EdgeFace 特征提取",
+                        ready = edgeFaceReady,
+                        status = displayEdgeFaceStatus
+                    )
+
+                    ModelStatusRow(
+                        name = "MiniFASNetV2 活体防伪",
+                        ready = livenessReady,
+                        status = displayMiniFASNetStatus
+                    )
+
+                    Spacer(modifier = Modifier.height(14.dp))
 
                     Button(
                         onClick = {
-
-                            if (!isLoading && scrfdModel == null) {
-
-                                isLoading = true
-                                modelStatus = "正在加载 SCRFD 模型..."
-
-                                scope.launch {
-
-                                    try {
-
-                                        val loadedModel =
-                                            withContext(Dispatchers.IO) {
-                                                ScrfdModel(context)
-                                            }
-
-                                        scrfdModel = loadedModel
-                                        modelStatus = "SCRFD 模型加载成功！"
-
-                                    } catch (e: Exception) {
-
-                                        modelStatus =
-                                            "SCRFD 加载失败：${e.message}"
-
-                                        Log.e(
-                                            "SCRFD",
-                                            "模型加载失败",
-                                            e
-                                        )
-
-                                    } finally {
-                                        isLoading = false
-                                    }
+                            scope.launch {
+                                loadScrfdModel()
+                                if (!useAiProcess) {
+                                    loadEdgeFaceModel()
+                                    loadMiniFASNetModel()
+                                } else {
+                                    aiClient.reconnectNow()
                                 }
                             }
                         },
                         modifier = Modifier.fillMaxWidth(),
-                        enabled = !isLoading && scrfdModel == null
+                        enabled = loadedCount < 3 &&
+                                !isLoading &&
+                                !isEdgeFaceLoading &&
+                                !isMiniFASNetLoading
                     ) {
-
                         Text(
-                            if (isLoading) {
-                                "正在加载 SCRFD..."
+                            if (loadedCount < 3) {
+                                "重新加载未就绪的模型"
                             } else {
-                                "加载 SCRFD 模型"
+                                "全部模型已就绪"
                             }
                         )
                     }
-
-                    Text(
-                        text = modelStatus,
-                        style = MaterialTheme.typography.bodySmall
-                    )
-
-                    Spacer(modifier = Modifier.height(16.dp))
-
-                    Button(
-                        onClick = {
-
-                            if (!isEdgeFaceLoading &&
-                                edgeFaceModel == null
-                            ) {
-
-                                isEdgeFaceLoading = true
-                                edgeFaceStatus =
-                                    "正在加载 EdgeFace 模型..."
-
-                                scope.launch {
-
-                                    try {
-
-                                        val loadedModel =
-                                            withContext(Dispatchers.IO) {
-                                                EdgeFaceModel(context)
-                                            }
-
-                                        edgeFaceModel = loadedModel
-
-                                        edgeFaceStatus =
-                                            "EdgeFace 模型加载成功！"
-
-                                    } catch (e: Exception) {
-
-                                        edgeFaceStatus =
-                                            "EdgeFace 加载失败：${e.message}"
-
-                                        Log.e(
-                                            "EdgeFace",
-                                            "模型加载失败",
-                                            e
-                                        )
-
-                                    } finally {
-                                        isEdgeFaceLoading = false
-                                    }
-                                }
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        enabled = !isEdgeFaceLoading &&
-                                edgeFaceModel == null
-                    ) {
-
-                        Text(
-                            if (isEdgeFaceLoading) {
-                                "正在加载 EdgeFace..."
-                            } else {
-                                "加载 EdgeFace 模型"
-                            }
-                        )
-                    }
-
-                    Text(
-                        text = edgeFaceStatus,
-                        style = MaterialTheme.typography.bodySmall
-                    )
 
                     Spacer(modifier = Modifier.height(20.dp))
 
@@ -1298,5 +2064,139 @@ fun FaceRecognitionPage() {
                 }
             }
         }
+    }
+}
+
+// ==================================================
+// 界面小组件
+// ==================================================
+
+@Composable
+private fun StatusPill(text: String, positive: Boolean) {
+
+    val container = if (positive) {
+        MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+    } else {
+        MaterialTheme.colorScheme.surfaceVariant
+    }
+
+    val content = if (positive) {
+        MaterialTheme.colorScheme.primary
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+    Surface(
+        color = container,
+        contentColor = content,
+        shape = RoundedCornerShape(50)
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelMedium,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+        )
+    }
+}
+
+@Composable
+private fun SummaryTile(
+    modifier: Modifier,
+    label: String,
+    value: String
+) {
+
+    Card(
+        modifier = modifier,
+        shape = RoundedCornerShape(16.dp)
+    ) {
+
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            Spacer(modifier = Modifier.height(4.dp))
+
+            Text(
+                text = value,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+private fun ModelStatusRow(
+    name: String,
+    ready: Boolean,
+    status: String
+) {
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+
+        Box(
+            modifier = Modifier
+                .size(9.dp)
+                .background(
+                    color = if (ready) {
+                        Color(0xFF2E7D32)
+                    } else {
+                        MaterialTheme.colorScheme.outline
+                    },
+                    shape = CircleShape
+                )
+        )
+
+        Spacer(modifier = Modifier.width(10.dp))
+
+        Column(modifier = Modifier.weight(1f)) {
+
+            Text(
+                text = name,
+                style = MaterialTheme.typography.bodyMedium
+            )
+
+            Text(
+                text = status,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+private fun InfoLine(label: String, value: String) {
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp)
+    ) {
+
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.width(96.dp)
+        )
+
+        Text(
+            text = value,
+            style = MaterialTheme.typography.labelMedium,
+            modifier = Modifier.weight(1f)
+        )
     }
 }
