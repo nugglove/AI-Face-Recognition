@@ -169,6 +169,76 @@ class ImagePreprocessor {
     }
 
     /**
+     * 第二阶段异步流水线用：从已经旋转好的 RGB Bitmap 生成 SCRFD 输入。
+     * 坐标系与 toRotatedBitmap 输出一致，不再做旋转。
+     * 归一化参数与 YUV 版本保持一致：RGB 0~255 → (x - 127.5) / 128。
+     */
+    fun preprocess(image: Bitmap): PreprocessResult {
+
+        val width = image.width
+        val height = image.height
+
+        val pixels = IntArray(width * height)
+        image.getPixels(pixels, 0, width, 0, 0, width, height)
+
+        val scale = min(
+            INPUT_SIZE.toFloat() / width,
+            INPUT_SIZE.toFloat() / height
+        )
+
+        val resizedWidth = (width * scale).toInt()
+        val resizedHeight = (height * scale).toInt()
+
+        val padX = (INPUT_SIZE - resizedWidth) / 2
+        val padY = (INPUT_SIZE - resizedHeight) / 2
+
+        val inputData = FloatArray(3 * INPUT_SIZE * INPUT_SIZE)
+        val planeSize = INPUT_SIZE * INPUT_SIZE
+        val mean = 127.5f
+        val std = 128.0f
+
+        for (targetY in 0 until INPUT_SIZE) {
+            for (targetX in 0 until INPUT_SIZE) {
+
+                var red = 0f
+                var green = 0f
+                var blue = 0f
+
+                if (
+                    targetX >= padX &&
+                    targetX < padX + resizedWidth &&
+                    targetY >= padY &&
+                    targetY < padY + resizedHeight
+                ) {
+                    val sourceX = (
+                            (targetX - padX) / scale
+                            ).toInt().coerceIn(0, width - 1)
+                    val sourceY = (
+                            (targetY - padY) / scale
+                            ).toInt().coerceIn(0, height - 1)
+
+                    val color = pixels[sourceY * width + sourceX]
+                    red = ((color shr 16) and 0xFF).toFloat()
+                    green = ((color shr 8) and 0xFF).toFloat()
+                    blue = (color and 0xFF).toFloat()
+                }
+
+                val pixelIndex = targetY * INPUT_SIZE + targetX
+                inputData[pixelIndex] = (red - mean) / std
+                inputData[planeSize + pixelIndex] = (green - mean) / std
+                inputData[2 * planeSize + pixelIndex] = (blue - mean) / std
+            }
+        }
+
+        return PreprocessResult(
+            inputData = inputData,
+            scale = scale,
+            padX = padX,
+            padY = padY
+        )
+    }
+
+    /**
      * 将 CameraX YUV 图像转换为旋转后的 RGB Bitmap。
      *
      * 返回图像的宽高与 SCRFD 预处理前的旋转图像坐标一致。

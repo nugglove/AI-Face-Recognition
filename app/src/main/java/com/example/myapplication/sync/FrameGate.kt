@@ -55,6 +55,13 @@ class FrameGate(val permits: Int) {
         semaphore.release()
     }
 
+    /** 已拿到许可但任务最终没有进入推理（提交被拒、图像转换失败等）时调用。 */
+    fun abort() {
+        inFlight.decrementAndGet()
+        dropped.incrementAndGet()
+        semaphore.release()
+    }
+
     fun snapshot(): Snapshot = Snapshot(
         permits = permits,
         availablePermits = semaphore.availablePermits(),

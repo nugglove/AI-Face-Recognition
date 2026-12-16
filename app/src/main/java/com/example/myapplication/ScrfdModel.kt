@@ -88,8 +88,10 @@ class ScrfdModel(context: Context) {
         return inputInfo.info.toString()
     }
 
-    // 执行 SCRFD 模型推理并解析人脸
-    @Synchronized
+    // 执行 SCRFD 模型推理并解析人脸。
+    // 第二阶段异步流水线：允许多个工作线程并发调用同一 OrtSession。
+    // ONNX Runtime 的 Session.Run 是线程安全的（多个 Run 可并发），
+    // 这里保留 isClosed 检查，不再用 @Synchronized 把推理串行化。
     fun detect(inputData: FloatArray): List<FaceDetection> {
 
         // 检查模型是否已经关闭

@@ -54,6 +54,14 @@ fun OsDebugPanel(
     var snapshot by remember { mutableStateOf(OsRuntime.debugSnapshot()) }
     var exportPath by remember { mutableStateOf<String?>(null) }
 
+    val modeSummary = if (snapshot.backpressureEnabled) {
+        "许可 ${snapshot.gate.permits}"
+    } else {
+        "无界对照"
+    }
+    val queueCapacityText =
+        if (snapshot.executor.queueCapacity == 0) "∞" else snapshot.executor.queueCapacity.toString()
+
     LaunchedEffect(Unit) {
         while (isActive) {
             snapshot = OsRuntime.debugSnapshot()
@@ -74,13 +82,22 @@ fun OsDebugPanel(
                     modifier = Modifier.weight(1f)
                 )
                 Text(
-                    text = "${snapshot.executor.configuredThreads} 线程 / 许可 ${snapshot.gate.permits}",
+                    text = "${snapshot.executor.configuredThreads} 线程 / $modeSummary",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
 
             Spacer(modifier = Modifier.height(8.dp))
+
+            OsInfoRow(
+                "背压模式",
+                if (snapshot.backpressureEnabled) {
+                    "有界并发（Semaphore）"
+                } else {
+                    "无界队列（对照）"
+                }
+            )
 
             OsInfoRow("主进程 PID", snapshot.mainPid.toString())
             OsInfoRow(
@@ -121,7 +138,7 @@ fun OsDebugPanel(
             OsInfoRow(
                 "推理线程池",
                 "活跃 ${snapshot.executor.activeCount} / 池 ${snapshot.executor.poolSize} · " +
-                        "队列 ${snapshot.executor.queueSize}/${snapshot.executor.queueCapacity} · " +
+                        "队列 ${snapshot.executor.queueSize}/$queueCapacityText · " +
                         "完成 ${snapshot.executor.completedTasks} · " +
                         "拒绝 ${snapshot.executor.rejectedTasks}"
             )
@@ -196,7 +213,7 @@ fun OsDebugPanel(
 
             Text("Semaphore 许可数", style = MaterialTheme.typography.labelSmall)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(1, 2).forEach { n ->
+                listOf(1, 2, 4).forEach { n ->
                     OutlinedButton(
                         onClick = { OsRuntime.setGatePermits(n) },
                         modifier = Modifier.weight(1f),
@@ -207,6 +224,30 @@ fun OsDebugPanel(
                             fontSize = 12.sp
                         )
                     }
+                }
+            }
+
+            Text("背压 / 排队模式", style = MaterialTheme.typography.labelSmall)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = { OsRuntime.setBackpressureEnabled(true) },
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(vertical = 4.dp, horizontal = 8.dp)
+                ) {
+                    Text(
+                        text = if (snapshot.backpressureEnabled) "✓ 有界并发" else "有界并发",
+                        fontSize = 12.sp
+                    )
+                }
+                OutlinedButton(
+                    onClick = { OsRuntime.setBackpressureEnabled(false) },
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(vertical = 4.dp, horizontal = 8.dp)
+                ) {
+                    Text(
+                        text = if (!snapshot.backpressureEnabled) "✓ 无界队列" else "无界队列",
+                        fontSize = 12.sp
+                    )
                 }
             }
 
@@ -251,8 +292,9 @@ fun OsDebugPanel(
             Spacer(modifier = Modifier.height(6.dp))
 
             Text(
-                text = "说明：当前为第一阶段埋点，推理仍在分析线程中同步等待结果；" +
-                        "线程数/许可数切换立即生效，丢帧与并发收益需在异步化改造后观察。",
+                text = "说明：第二阶段已改为异步生产者-消费者，分析线程只拷贝帧并投递任务，" +
+                        "推理与后处理在 ai-infer 线程执行；有界模式用 Semaphore 许可限制在途帧并丢帧，" +
+                        "无界队列仅用于短时对照实验，注意内存增长。",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
