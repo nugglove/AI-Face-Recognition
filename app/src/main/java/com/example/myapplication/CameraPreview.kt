@@ -43,6 +43,10 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import com.example.myapplication.ai.AiInference
+import com.example.myapplication.perf.FrameSample
+import com.example.myapplication.perf.OsRuntime
+import com.example.myapplication.perf.traceSection
+import com.example.myapplication.scheduler.AiExecutor
 import java.util.concurrent.Executors
 
 private data class FaceOverlayState(
@@ -128,7 +132,9 @@ fun CameraPreview(
     ) {
 
         val analysisExecutor =
-            Executors.newSingleThreadExecutor()
+            Executors.newSingleThreadExecutor(
+                AiExecutor.namedThreadFactory("cam-analyzer-")
+            )
 
         val mainExecutor =
             ContextCompat.getMainExecutor(context)
@@ -199,10 +205,26 @@ fun CameraPreview(
 
                 analysis.setAnalyzer(analysisExecutor) { imageProxy ->
 
+                    val gate = OsRuntime.frameGate
+
+                    if (!gate.tryEnter()) {
+
+                        imageProxy.close()
+                        return@setAnalyzer
+                    }
+
+                    val frameId = OsRuntime.metrics.nextFrameId()
+
+                    val callbackStartNs =
+                        SystemClock.elapsedRealtimeNanos()
+
+                    var livenessTotalMs = 0f
+                    var livenessModelMs = 0f
+                    var featureTotalMs = 0f
+
                     try {
 
-                        val totalStart =
-                            SystemClock.elapsedRealtimeNanos()
+                        val totalStart = callbackStartNs
 
                         val rotationDegrees =
                             imageProxy.imageInfo.rotationDegrees
@@ -225,8 +247,9 @@ fun CameraPreview(
                         val preprocessStart =
                             SystemClock.elapsedRealtimeNanos()
 
-                        val result =
+                        val result = traceSection("cam.preprocess") {
                             preprocessor.preprocess(imageProxy)
+                        }
 
                         val preprocessEnd =
                             SystemClock.elapsedRealtimeNanos()
@@ -239,9 +262,14 @@ fun CameraPreview(
                         val detectionStart =
                             SystemClock.elapsedRealtimeNanos()
 
-                        val detections =
-                            scrfdModel?.detect(result.inputData)
-                                ?: emptyList()
+                        val detections = traceSection("ai.detect") {
+                            OsRuntime.aiExecutor.call {
+                                traceSection("ai-detect-work") {
+                                    scrfdModel?.detect(result.inputData)
+                                        ?: emptyList<FaceDetection>()
+                                }
+                            }
+                        }
 
                         val detectionEnd =
                             SystemClock.elapsedRealtimeNanos()
@@ -389,21 +417,30 @@ fun CameraPreview(
                                     SystemClock.elapsedRealtimeNanos()
 
                                 // 注意：这里传入 context
-                                val livenessInput =
+                                val livenessInput = traceSection("cam.livenessPre") {
                                     livenessPreprocessor.preprocess(
                                         context = context,
                                         bitmap = currentBitmap,
                                         faceBox = faceRect
                                     )
+                                }
 
                                 // 走 AiInference：单进程模式直接调用本地模型，
                                 // 双进程模式则是一次 Binder 调用，耗时里含 IPC 开销
                                 val inference = aiInference
                                     ?: throw IllegalStateException("推理后端尚未就绪")
 
-                                val rawResult =
-                                    inference.runLiveness(livenessInput)
-                                        .toLivenessResult()
+                                val rawAi = traceSection("ai.liveness") {
+                                    OsRuntime.aiExecutor.call {
+                                        traceSection("ai-liveness-work") {
+                                            inference.runLiveness(livenessInput)
+                                        }
+                                    }
+                                }
+
+                                val rawResult = rawAi.toLivenessResult()
+
+                                livenessModelMs = rawAi.inferenceMs
 
                                 Log.d(
                                     "MiniFASNet",
@@ -416,9 +453,12 @@ fun CameraPreview(
                                 val livenessEnd =
                                     SystemClock.elapsedRealtimeNanos()
 
-                                lastLivenessInferenceTime =
+                                livenessTotalMs =
                                     (livenessEnd - livenessStart) /
                                             1_000_000f
+
+                                lastLivenessInferenceTime =
+                                    livenessTotalMs
 
                                 val stableResult =
                                     livenessStabilizer.add(rawResult)
@@ -542,10 +582,15 @@ fun CameraPreview(
                                     val inferenceStart =
                                         SystemClock.elapsedRealtimeNanos()
 
-                                    val features =
-                                        featureInference.runFeature(
-                                            edgeFaceInput
-                                        )
+                                    val features = traceSection("ai.feature") {
+                                        OsRuntime.aiExecutor.call {
+                                            traceSection("ai-feature-work") {
+                                                featureInference.runFeature(
+                                                    edgeFaceInput
+                                                )
+                                            }
+                                        }
+                                    }
 
                                     val inferenceEnd =
                                         SystemClock.elapsedRealtimeNanos()
@@ -553,6 +598,8 @@ fun CameraPreview(
                                     val inferenceTime =
                                         (inferenceEnd - inferenceStart) /
                                                 1_000_000f
+
+                                    featureTotalMs = inferenceTime
 
                                     if (
                                         features.size == 512 &&
@@ -612,6 +659,24 @@ fun CameraPreview(
                             (totalEnd - totalStart) /
                                     1_000_000f
 
+                        OsRuntime.metrics.recordFrame(
+                            FrameSample(
+                                frameId = frameId,
+                                startNs = totalStart,
+                                preprocessMs = preprocessTime,
+                                detectMs = detectionTime,
+                                livenessMs = livenessTotalMs,
+                                livenessModelMs = livenessModelMs,
+                                featureMs = featureTotalMs,
+                                totalMs = totalTime,
+                                analyzedAtNs = totalEnd,
+                                threadName = Thread.currentThread().name,
+                                threadConfig = OsRuntime.aiExecutor.configuredThreads(),
+                                gatePermits = gate.permits,
+                                mode = aiInference?.label ?: "未就绪"
+                            )
+                        )
+
                         val newState = FaceOverlayState(
                             detections = detections,
                             scale = result.scale,
@@ -629,6 +694,11 @@ fun CameraPreview(
                         mainExecutor.execute {
                             if (!isDisposed) {
                                 overlayState = newState
+                                OsRuntime.metrics.markUiDispatch(
+                                    frameId,
+                                    (SystemClock.elapsedRealtimeNanos() -
+                                            callbackStartNs) / 1_000_000f
+                                )
                             }
                         }
 
@@ -641,7 +711,11 @@ fun CameraPreview(
                         )
 
                     } finally {
-                        imageProxy.close()
+                        try {
+                            imageProxy.close()
+                        } finally {
+                            gate.exit()
+                        }
                     }
                 }
 
