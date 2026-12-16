@@ -3,6 +3,7 @@ package com.example.myapplication
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
@@ -47,7 +48,10 @@ import com.example.myapplication.perf.FrameSample
 import com.example.myapplication.perf.OsRuntime
 import com.example.myapplication.perf.traceSection
 import com.example.myapplication.scheduler.AiExecutor
+import com.example.myapplication.sync.FrameGate
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicLong
 
 private data class FaceOverlayState(
     val detections: List<FaceDetection> = emptyList(),
@@ -145,7 +149,7 @@ fun CameraPreview(
         var imageAnalysis: ImageAnalysis? = null
         var isDisposed = false
 
-        // 以下变量只在 analyzer 单线程中访问
+        // 以下状态变量只允许在 stateLock 内访问（多个推理工作线程共享）
         var lastFeatureAttemptTime = 0L
         var lastLivenessAttemptTime = 0L
 
@@ -184,102 +188,72 @@ fun CameraPreview(
             overlayState = FaceOverlayState()
         }
 
-        cameraProviderFuture.addListener({
+        val stateLock = Any()
+        var lastStateFrameId = 0L
+        val latestUiFrameId = AtomicLong(0L)
 
-            if (isDisposed) return@addListener
+        fun processFrame(
+            frameId: Long,
+            callbackStartNs: Long,
+            submittedAtNs: Long,
+            rotatedBitmap: Bitmap,
+            gate: FrameGate?,
+            executor: AiExecutor
+        ) {
+
+            var preprocessMs = 0f
+            var detectMs = 0f
+            var livenessTotalMs = 0f
+            var livenessModelMs = 0f
+            var featureTotalMs = 0f
+            var queueWaitMs = 0f
+            var shouldPostOverlay = false
+            var overlayLiveness: StableLivenessResult? = null
+            var overlayLivenessTime = 0f
 
             try {
 
-                val provider = cameraProviderFuture.get()
+                queueWaitMs =
+                    ((SystemClock.elapsedRealtimeNanos() - submittedAtNs) /
+                            1_000_000f).coerceAtLeast(0f)
 
-                val preview = Preview.Builder().build()
-                preview.surfaceProvider = previewView.surfaceProvider
+                val preprocessStart =
+                    SystemClock.elapsedRealtimeNanos()
 
-                val analysis = ImageAnalysis.Builder()
-                    .setBackpressureStrategy(
-                        ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST
-                    )
-                    .build()
+                val result = traceSection("cam.preprocess.bitmap") {
+                    preprocessor.preprocess(rotatedBitmap)
+                }
 
-                imageAnalysis = analysis
+                val preprocessEnd =
+                    SystemClock.elapsedRealtimeNanos()
 
-                analysis.setAnalyzer(analysisExecutor) { imageProxy ->
+                preprocessMs =
+                    (preprocessEnd - preprocessStart) / 1_000_000f
 
-                    val gate = OsRuntime.frameGate
+                val detectionStart =
+                    SystemClock.elapsedRealtimeNanos()
 
-                    if (!gate.tryEnter()) {
-
-                        imageProxy.close()
-                        return@setAnalyzer
+                val detections = traceSection("ai.detect") {
+                    traceSection("ai-detect-work") {
+                        scrfdModel?.detect(result.inputData)
+                            ?: emptyList<FaceDetection>()
                     }
+                }
 
-                    val frameId = OsRuntime.metrics.nextFrameId()
+                val detectionEnd =
+                    SystemClock.elapsedRealtimeNanos()
 
-                    val callbackStartNs =
-                        SystemClock.elapsedRealtimeNanos()
+                detectMs =
+                    (detectionEnd - detectionStart) / 1_000_000f
 
-                    var livenessTotalMs = 0f
-                    var livenessModelMs = 0f
-                    var featureTotalMs = 0f
+                val now =
+                    SystemClock.elapsedRealtime()
 
-                    try {
+                synchronized(stateLock) {
 
-                        val totalStart = callbackStartNs
+                    if (frameId > lastStateFrameId) {
 
-                        val rotationDegrees =
-                            imageProxy.imageInfo.rotationDegrees
-
-                        val rotatedWidth: Int
-                        val rotatedHeight: Int
-
-                        if (
-                            rotationDegrees == 90 ||
-                            rotationDegrees == 270
-                        ) {
-                            rotatedWidth = imageProxy.height
-                            rotatedHeight = imageProxy.width
-                        } else {
-                            rotatedWidth = imageProxy.width
-                            rotatedHeight = imageProxy.height
-                        }
-
-                        // 1. SCRFD 图像预处理
-                        val preprocessStart =
-                            SystemClock.elapsedRealtimeNanos()
-
-                        val result = traceSection("cam.preprocess") {
-                            preprocessor.preprocess(imageProxy)
-                        }
-
-                        val preprocessEnd =
-                            SystemClock.elapsedRealtimeNanos()
-
-                        val preprocessTime =
-                            (preprocessEnd - preprocessStart) /
-                                    1_000_000f
-
-                        // 2. SCRFD 人脸检测
-                        val detectionStart =
-                            SystemClock.elapsedRealtimeNanos()
-
-                        val detections = traceSection("ai.detect") {
-                            OsRuntime.aiExecutor.call {
-                                traceSection("ai-detect-work") {
-                                    scrfdModel?.detect(result.inputData)
-                                        ?: emptyList<FaceDetection>()
-                                }
-                            }
-                        }
-
-                        val detectionEnd =
-                            SystemClock.elapsedRealtimeNanos()
-
-                        val detectionTime =
-                            (detectionEnd - detectionStart) /
-                                    1_000_000f
-
-                        val now =
-                            SystemClock.elapsedRealtime()
+                        lastStateFrameId = frameId
 
                         // 3. 人脸消失处理
                         if (detections.isEmpty()) {
@@ -384,34 +358,7 @@ fun CameraPreview(
 
                             lastLivenessAttemptTime = now
 
-                            var rotatedBitmap:
-                                    android.graphics.Bitmap? = null
-
                             try {
-
-                                val currentBitmap =
-                                    preprocessor.toRotatedBitmap(imageProxy)
-
-                                rotatedBitmap = currentBitmap
-
-                                // 调试日志：检查旋转后的图像尺寸和人脸框
-                                Log.d(
-                                    "LivenessDebug",
-                                    "旋转后Bitmap=${currentBitmap.width}x${currentBitmap.height}, " +
-                                            "SCRFD还原人脸框=$faceRect, " +
-                                            "旋转角度=$rotationDegrees"
-                                )
-
-                                // 调试日志：检查人脸框是否落在图像范围内
-                                Log.d(
-                                    "LivenessDebug",
-                                    "人脸框范围检查：" +
-                                            "left=${faceRect.left}, " +
-                                            "top=${faceRect.top}, " +
-                                            "right=${faceRect.right}, " +
-                                            "bottom=${faceRect.bottom}, " +
-                                            "图像宽高=${currentBitmap.width}x${currentBitmap.height}"
-                                )
 
                                 val livenessStart =
                                     SystemClock.elapsedRealtimeNanos()
@@ -420,7 +367,7 @@ fun CameraPreview(
                                 val livenessInput = traceSection("cam.livenessPre") {
                                     livenessPreprocessor.preprocess(
                                         context = context,
-                                        bitmap = currentBitmap,
+                                        bitmap = rotatedBitmap,
                                         faceBox = faceRect
                                     )
                                 }
@@ -431,10 +378,8 @@ fun CameraPreview(
                                     ?: throw IllegalStateException("推理后端尚未就绪")
 
                                 val rawAi = traceSection("ai.liveness") {
-                                    OsRuntime.aiExecutor.call {
-                                        traceSection("ai-liveness-work") {
-                                            inference.runLiveness(livenessInput)
-                                        }
+                                    traceSection("ai-liveness-work") {
+                                        inference.runLiveness(livenessInput)
                                     }
                                 }
 
@@ -486,9 +431,6 @@ fun CameraPreview(
                                 )
 
                                 resetLiveness()
-
-                            } finally {
-                                rotatedBitmap?.recycle()
                             }
                         }
 
@@ -583,12 +525,10 @@ fun CameraPreview(
                                         SystemClock.elapsedRealtimeNanos()
 
                                     val features = traceSection("ai.feature") {
-                                        OsRuntime.aiExecutor.call {
-                                            traceSection("ai-feature-work") {
-                                                featureInference.runFeature(
-                                                    edgeFaceInput
-                                                )
-                                            }
+                                        traceSection("ai-feature-work") {
+                                            featureInference.runFeature(
+                                                edgeFaceInput
+                                            )
                                         }
                                     }
 
@@ -651,73 +591,183 @@ fun CameraPreview(
                             }
                         }
 
-                        // 10. 总耗时
-                        val totalEnd =
-                            SystemClock.elapsedRealtimeNanos()
+                        overlayLiveness = displayedLiveness
+                        overlayLivenessTime = displayedLivenessTime
+                        shouldPostOverlay = true
+                    }
+                }
 
-                        val totalTime =
-                            (totalEnd - totalStart) /
-                                    1_000_000f
+                val totalEnd =
+                    SystemClock.elapsedRealtimeNanos()
 
-                        OsRuntime.metrics.recordFrame(
-                            FrameSample(
-                                frameId = frameId,
-                                startNs = totalStart,
-                                preprocessMs = preprocessTime,
-                                detectMs = detectionTime,
-                                livenessMs = livenessTotalMs,
-                                livenessModelMs = livenessModelMs,
-                                featureMs = featureTotalMs,
-                                totalMs = totalTime,
-                                analyzedAtNs = totalEnd,
-                                threadName = Thread.currentThread().name,
-                                threadConfig = OsRuntime.aiExecutor.configuredThreads(),
-                                gatePermits = gate.permits,
-                                mode = aiInference?.label ?: "未就绪"
+                val totalTime =
+                    (totalEnd - callbackStartNs) /
+                            1_000_000f
+
+                if (shouldPostOverlay) {
+
+                    val newState = FaceOverlayState(
+                        detections = detections,
+                        scale = result.scale,
+                        padX = result.padX,
+                        padY = result.padY,
+                        imageWidth = rotatedBitmap.width,
+                        imageHeight = rotatedBitmap.height,
+                        preprocessTime = preprocessMs,
+                        detectionTime = detectMs,
+                        totalTime = totalTime,
+                        liveness = overlayLiveness,
+                        livenessTime = overlayLivenessTime
+                    )
+
+                    mainExecutor.execute {
+                        if (
+                            !isDisposed &&
+                            frameId > latestUiFrameId.get()
+                        ) {
+                            latestUiFrameId.set(frameId)
+                            overlayState = newState
+                            OsRuntime.metrics.markUiDispatch(
+                                frameId,
+                                (SystemClock.elapsedRealtimeNanos() -
+                                        callbackStartNs) / 1_000_000f
                             )
-                        )
-
-                        val newState = FaceOverlayState(
-                            detections = detections,
-                            scale = result.scale,
-                            padX = result.padX,
-                            padY = result.padY,
-                            imageWidth = rotatedWidth,
-                            imageHeight = rotatedHeight,
-                            preprocessTime = preprocessTime,
-                            detectionTime = detectionTime,
-                            totalTime = totalTime,
-                            liveness = displayedLiveness,
-                            livenessTime = displayedLivenessTime
-                        )
-
-                        mainExecutor.execute {
-                            if (!isDisposed) {
-                                overlayState = newState
-                                OsRuntime.metrics.markUiDispatch(
-                                    frameId,
-                                    (SystemClock.elapsedRealtimeNanos() -
-                                            callbackStartNs) / 1_000_000f
-                                )
-                            }
                         }
+                    }
+                }
+
+                OsRuntime.metrics.recordFrame(
+                    FrameSample(
+                        frameId = frameId,
+                        startNs = callbackStartNs,
+                        preprocessMs = preprocessMs,
+                        detectMs = detectMs,
+                        livenessMs = livenessTotalMs,
+                        livenessModelMs = livenessModelMs,
+                        featureMs = featureTotalMs,
+                        queueWaitMs = queueWaitMs,
+                        totalMs = totalTime,
+                        analyzedAtNs = totalEnd,
+                        threadName = Thread.currentThread().name,
+                        threadConfig = executor.configuredThreads(),
+                        gatePermits = gate?.permits ?: 0,
+                        mode = aiInference?.label ?: "未就绪"
+                    )
+                )
+
+            } catch (e: Exception) {
+
+                Log.e(
+                    "SCRFD",
+                    "异步帧处理失败：frameId=$frameId",
+                    e
+                )
+
+            } finally {
+
+                try {
+                    rotatedBitmap.recycle()
+                } catch (e: Exception) {
+                    Log.w("SCRFD", "Bitmap 回收失败", e)
+                }
+
+                gate?.exit()
+            }
+        }
+
+        cameraProviderFuture.addListener({
+
+            if (isDisposed) return@addListener
+
+            try {
+
+                val provider = cameraProviderFuture.get()
+
+                val preview = Preview.Builder().build()
+                preview.surfaceProvider = previewView.surfaceProvider
+
+                val analysis = ImageAnalysis.Builder()
+                    .setBackpressureStrategy(
+                        ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST
+                    )
+                    .build()
+
+                imageAnalysis = analysis
+
+                analysis.setAnalyzer(analysisExecutor) { imageProxy ->
+
+                    val gate =
+                        if (OsRuntime.backpressureEnabled) OsRuntime.frameGate else null
+
+                    if (gate != null && !gate.tryEnter()) {
+
+                        imageProxy.close()
+                        return@setAnalyzer
+                    }
+
+                    val frameId = OsRuntime.metrics.nextFrameId()
+
+                    val callbackStartNs =
+                        SystemClock.elapsedRealtimeNanos()
+
+                    val rotatedBitmap: Bitmap
+
+                    try {
+                        rotatedBitmap = traceSection("cam.toBitmap") {
+                            preprocessor.toRotatedBitmap(imageProxy)
+                        }
+                    } catch (e: Exception) {
+
+                        Log.e("SCRFD", "图像转换失败", e)
+
+                        imageProxy.close()
+                        gate?.abort()
+                        return@setAnalyzer
+                    }
+
+                    // 生产者只负责拷贝/旋转图像，随后立即关闭 ImageProxy，
+                    // 推理与状态更新交给 ai-infer 工作线程异步完成。
+                    imageProxy.close()
+
+                    val executor = OsRuntime.activeExecutor()
+                    val submittedAtNs = SystemClock.elapsedRealtimeNanos()
+
+                    try {
+
+                        executor.submit {
+                            processFrame(
+                                frameId = frameId,
+                                callbackStartNs = callbackStartNs,
+                                submittedAtNs = submittedAtNs,
+                                rotatedBitmap = rotatedBitmap,
+                                gate = gate,
+                                executor = executor
+                            )
+                        }
+
+                    } catch (e: RejectedExecutionException) {
+
+                        Log.w(
+                            "OS",
+                            "推理队列已满，丢弃帧 #$frameId（线程 ${Thread.currentThread().name}）"
+                        )
+
+                        rotatedBitmap.recycle()
+                        gate?.abort()
 
                     } catch (e: Exception) {
 
                         Log.e(
                             "SCRFD",
-                            "图像处理或模型推理失败",
+                            "任务提交失败，丢弃帧 #$frameId",
                             e
                         )
 
-                    } finally {
-                        try {
-                            imageProxy.close()
-                        } finally {
-                            gate.exit()
-                        }
+                        rotatedBitmap.recycle()
+                        gate?.abort()
                     }
                 }
+
 
                 val cameraSelector =
                     CameraSelector.DEFAULT_FRONT_CAMERA

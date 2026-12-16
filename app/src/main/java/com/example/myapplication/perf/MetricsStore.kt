@@ -75,9 +75,11 @@ class MetricsStore(
         }
 
         val fps = if (window.size >= 2) {
-            val spanNs = window.last().startNs - window.first().startNs
+            // 异步流水线下各帧完成顺序可能乱序，先按 startNs 排序再算采样间隔
+            val starts = window.map { it.startNs }.sorted()
+            val spanNs = starts.last() - starts.first()
             if (spanNs > 0L) {
-                (window.size - 1) * 1_000_000_000.0 / spanNs
+                (starts.size - 1) * 1_000_000_000.0 / spanNs
             } else {
                 0.0
             }
@@ -86,12 +88,13 @@ class MetricsStore(
         }
 
         val summaries = listOf(
-            summarize("预处理", window) { it.preprocessMs },
-            summarize("检测(含调度)", window) { it.detectMs },
+            summarize("排队等待", window) { it.queueWaitMs },
+            summarize("预处理(工作线程)", window) { it.preprocessMs },
+            summarize("检测", window) { it.detectMs },
             summarize("活体(含预处理)", window) { it.livenessMs },
             summarize("活体模型", window) { it.livenessModelMs },
             summarize("特征提取", window) { it.featureMs },
-            summarize("总耗时", window) { it.totalMs },
+            summarize("总耗时(含排队)", window) { it.totalMs },
             summarize("UI 回传", window) { it.uiDispatchMs }
         )
 
@@ -109,7 +112,8 @@ class MetricsStore(
     fun reset() {
         samples.clear()
         recordedTotal = 0L
-        nextFrameId = 0L
+        // 注意：nextFrameId 不能归零。CameraPreview 用 frameId 判断结果是否过期，
+        // 归零会让重置后的新帧被误判为旧帧而全部丢弃。
         lastCpuSampleNs = 0L
         lastCpuMs = 0L
         cpuPercent = 0.0
@@ -125,7 +129,7 @@ class MetricsStore(
         file.bufferedWriter().use { writer ->
             writer.write(
                 "frameId,startNs,preprocessMs,detectMs,livenessMs,livenessModelMs," +
-                        "featureMs,totalMs,uiDispatchMs,analyzedAtNs,threadName," +
+                        "featureMs,queueWaitMs,totalMs,uiDispatchMs,analyzedAtNs,threadName," +
                         "threadConfig,gatePermits,mode\n"
             )
             for (s in samples) {
@@ -138,6 +142,7 @@ class MetricsStore(
                         s.livenessMs,
                         s.livenessModelMs,
                         s.featureMs,
+                        s.queueWaitMs,
                         s.totalMs,
                         s.uiDispatchMs ?: "",
                         s.analyzedAtNs,

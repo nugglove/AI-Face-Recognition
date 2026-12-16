@@ -3,12 +3,15 @@ package com.example.myapplication.perf
 import android.os.Trace
 
 /**
- * 单帧的埋点数据。
+ * 单帧的埋点数据（第二阶段异步流水线）。
  *
  * 所有时间均为 SystemClock.elapsedRealtimeNanos() 时间轴，单位字段里明确带 Ms 的除外。
  * 说明：
- * - detectMs / featureMs / livenessMs 都包含了“投递到 ai-infer 线程池再等待结果”的调度开销
+ * - queueWaitMs 为任务提交到工作线程开始处理的等待时间
+ * - preprocessMs 为工作线程内 Bitmap → SCRFD 输入预处理耗时
+ * - detectMs 为 SCRFD 检测耗时；livenessMs / featureMs 为对应阶段耗时
  * - livenessModelMs 是模型纯推理耗时（双进程时为服务端返回值，单进程时为本地推理耗时）
+ * - totalMs 从摄像头回调进入到工作线程处理完成（包含拷贝、排队、检测、活体、特征）
  * - uiDispatchMs 是 mainExecutor 真正执行 UI 更新时间点相对摄像头回调进入时刻的差值
  */
 data class FrameSample(
@@ -19,6 +22,7 @@ data class FrameSample(
     val livenessMs: Float,
     val livenessModelMs: Float,
     val featureMs: Float,
+    val queueWaitMs: Float,
     val totalMs: Float,
     val analyzedAtNs: Long,
     val threadName: String,

@@ -1,9 +1,11 @@
 package com.example.myapplication.scheduler
 
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.BlockingQueue
 import java.util.concurrent.Callable
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Future
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadFactory
 import java.util.concurrent.ThreadPoolExecutor
@@ -14,13 +16,16 @@ import java.util.concurrent.atomic.AtomicLong
 /**
  * AI 推理工作线程池。
  *
- * - 线程名 ai-infer-1、ai-infer-2 ...，便于在 Profiler/Perfetto 中识别
- * - 有界队列，避免任务无限堆积
+ * - 线程名由 threadPrefix 决定（默认 ai-infer-1、ai-infer-2 ...），便于在 Profiler/Perfetto 中识别
+ * - queueCapacity > 0 为有界队列；queueCapacity == 0 为无界队列（仅用于“无信号量限流”对照实验）
  * - 支持运行时调整线程数（1 / 2 / 4 对照实验），下一次提交生效
- * - call{} 是同步封装：把任务交给 ai-infer 线程执行并等待结果，
- *   不改变原有“分析线程同步等待推理”的时序，只把推理线程角色分离出来。
+ * - call{} 仍保留给需要同步等待的调用方（第二阶段 CameraPreview 不再使用）
  */
-class AiExecutor(initialThreads: Int, queueCapacity: Int) {
+class AiExecutor(
+    initialThreads: Int,
+    queueCapacity: Int,
+    private val threadPrefix: String = "ai-infer-"
+) {
 
     data class Snapshot(
         val configuredThreads: Int,
@@ -34,19 +39,27 @@ class AiExecutor(initialThreads: Int, queueCapacity: Int) {
     )
 
     private val rejected = AtomicLong(0L)
-    private val queueCapacity = queueCapacity.coerceAtLeast(1)
+    @Volatile
+    private var completedBaseline = 0L
+    @Volatile
+    private var rejectedBaseline = 0L
+    /** 0 表示无界队列（对照模式）；>0 表示有界队列容量。 */
+    private val capacity = if (queueCapacity <= 0) 0 else queueCapacity
     private val initial = initialThreads.coerceIn(1, 8)
+
+    private val queue: BlockingQueue<Runnable> =
+        if (capacity == 0) LinkedBlockingQueue<Runnable>() else ArrayBlockingQueue<Runnable>(capacity)
 
     private val executor = ThreadPoolExecutor(
         initial,
         initial,
         0L,
         TimeUnit.MILLISECONDS,
-        ArrayBlockingQueue(queueCapacity),
-        namedThreadFactory("ai-infer-"),
+        queue,
+        namedThreadFactory(threadPrefix),
         java.util.concurrent.RejectedExecutionHandler { _, _ ->
             rejected.incrementAndGet()
-            throw RejectedExecutionException("ai-infer 队列已满")
+            throw RejectedExecutionException("$threadPrefix 队列已满")
         }
     )
 
@@ -89,16 +102,22 @@ class AiExecutor(initialThreads: Int, queueCapacity: Int) {
 
     fun configuredThreads(): Int = executor.corePoolSize
 
+    /** “重置统计”时调用：把累计计数归零（保留线程池和正在运行的任务）。 */
+    fun resetCounters() {
+        completedBaseline = executor.completedTaskCount
+        rejectedBaseline = rejected.get()
+    }
+
     fun snapshot(): Snapshot = Snapshot(
         configuredThreads = executor.corePoolSize,
         poolSize = executor.poolSize,
         activeCount = executor.activeCount,
         queueSize = executor.queue.size,
-        queueCapacity = queueCapacity,
-        completedTasks = executor.completedTaskCount,
-        rejectedTasks = rejected.get(),
+        queueCapacity = capacity,
+        completedTasks = (executor.completedTaskCount - completedBaseline).coerceAtLeast(0L),
+        rejectedTasks = (rejected.get() - rejectedBaseline).coerceAtLeast(0L),
         threadStates = Thread.getAllStackTraces().keys
-            .filter { it.name.startsWith("ai-infer-") }
+            .filter { it.name.startsWith(threadPrefix) }
             .sortedBy { it.name }
             .map { "${it.name}(${it.state})" }
     )
