@@ -39,6 +39,7 @@ import com.example.myapplication.ai.AiInference
 import com.example.myapplication.ai.AiServiceClient
 import com.example.myapplication.ai.LocalAiInference
 import com.example.myapplication.ai.RemoteAiInference
+import com.example.myapplication.debug.OsDebugPanel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -1379,6 +1380,17 @@ fun FaceRecognitionPage() {
                 }
             }
         }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        // ==================================================
+        // 系统运行状态 / OS 机制调试面板
+        // ==================================================
+
+        OsDebugPanel(
+            ipcSnapshot = aiSnapshot,
+            modifier = Modifier.fillMaxWidth()
+        )
 
         Spacer(modifier = Modifier.height(10.dp))
 
