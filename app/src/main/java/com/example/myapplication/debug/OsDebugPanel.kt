@@ -289,15 +289,6 @@ fun OsDebugPanel(
                 )
             }
 
-            Spacer(modifier = Modifier.height(6.dp))
-
-            Text(
-                text = "说明：第二阶段已改为异步生产者-消费者，分析线程只拷贝帧并投递任务，" +
-                        "推理与后处理在 ai-infer 线程执行；有界模式用 Semaphore 许可限制在途帧并丢帧，" +
-                        "无界队列仅用于短时对照实验，注意内存增长。",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
         }
     }
 }
