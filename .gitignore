@@ -13,3 +13,7 @@
 .externalNativeBuild
 .cxx
 local.properties
+
+# 本地答辩材料（PPT 与素材不上传仓库）
+/docs/presentation/
+/*.pptx

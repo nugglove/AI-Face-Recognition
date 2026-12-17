@@ -66,4 +66,18 @@ Android 端离线人脸识别应用，Kotlin + Jetpack Compose + ONNX Runtime，
 | 3 | 活体显示「真人」后，可进行「人脸注册」或「身份识别」 |
 | 4 | 向下滚动查看「运行架构」卡（单/双进程切换、模拟服务崩溃、重新连接）和「系统运行状态」面板 |
 
+## 实验留档
+
+实验的原始数据、trace、图表和采集脚本都放在 `docs/experiments/`：
+
+| 内容 | 路径 |
+|---|---|
+| 线程 1/2/4 与有界许可 1/2/4 vs 无界队列的实测 CSV | `docs/experiments/q_*.csv` |
+| 实测汇总与原始快照 | `docs/experiments/summary_quick.md`、`docs/experiments/results_quick.json` |
+| 对比统计图 | `docs/experiments/chart_threads.png`、`docs/experiments/chart_queue.png` |
+| 内核调度 atrace（sched，约 37 MB） | `docs/experiments/trace_sched.txt` |
+| atrace 区间统计 | `docs/experiments/trace_summary.md` |
+| 系统运行状态面板导出的 CSV | `docs/experiments/os_metrics/` |
+| 实验采集与分析脚本 | `docs/experiments/scripts/` |
+
 详细设计见 `docs/` 下的三篇说明文档。
